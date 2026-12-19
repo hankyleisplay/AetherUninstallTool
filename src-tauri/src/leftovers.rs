@@ -354,6 +354,7 @@ mod tests {
             registry_key: None,
             bundle_or_package_id: bundle_id.map(str::to_string),
             desktop_file: None,
+            icon_source: None,
             is_system: false,
             is_broken: false,
             broken_reason: None,

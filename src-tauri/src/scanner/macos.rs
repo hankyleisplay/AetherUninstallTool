@@ -28,6 +28,42 @@ fn list_brew_casks() -> HashSet<String> {
         .collect()
 }
 
+fn resolve_bundle_icns(app_path: &Path, icon_file: Option<&str>) -> Option<String> {
+    let resources = app_path.join("Contents/Resources");
+    if !resources.is_dir() {
+        return None;
+    }
+
+    if let Some(raw_name) = icon_file {
+        let candidate = if raw_name.to_ascii_lowercase().ends_with(".icns") {
+            resources.join(raw_name)
+        } else {
+            resources.join(format!("{raw_name}.icns"))
+        };
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+        let png_candidate = resources.join(format!("{raw_name}.png"));
+        if png_candidate.is_file() {
+            return Some(png_candidate.to_string_lossy().to_string());
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(&resources) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.eq_ignore_ascii_case("icns"))
+                .unwrap_or(false)
+            {
+                return Some(p.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
     let mut apps = Vec::new();
     let mut seen = HashSet::new();
@@ -65,9 +101,15 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
                 .ok()
                 .and_then(|bytes| parse_info_plist_bytes(&bytes, &fallback_name));
 
-            let (name, bundle_id, version, publisher) = match meta {
-                Some(m) => (m.name, m.bundle_id, m.version, m.publisher),
-                None => (fallback_name, None, "0.0.0".to_string(), "Unknown".to_string()),
+            let (name, bundle_id, version, publisher, icon_file) = match meta {
+                Some(m) => (m.name, m.bundle_id, m.version, m.publisher, m.icon_file),
+                None => (
+                    fallback_name,
+                    None,
+                    "0.0.0".to_string(),
+                    "Unknown".to_string(),
+                    None,
+                ),
             };
 
             let is_system = bundle_id
@@ -86,7 +128,9 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
                 AppSource::MacApp
             };
 
-            let size_bytes = dir_size_bounded(&path, 5000);
+            let size_bytes = dir_size_bounded(&path, 1500);
+            let icon_source = resolve_bundle_icns(&path, icon_file.as_deref());
+
             apps.push(InstalledApp {
                 id,
                 name,
@@ -109,6 +153,7 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
                 registry_key: None,
                 bundle_or_package_id: bundle_id,
                 desktop_file: None,
+                icon_source,
                 is_system,
                 is_broken: false,
                 broken_reason: None,

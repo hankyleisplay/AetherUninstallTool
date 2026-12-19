@@ -1,7 +1,16 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+
+/// Helper so PowerShell JSON `null` fields deserialize to `T::default()`.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Parsed metadata from a macOS `.app/Contents/Info.plist`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,6 +19,7 @@ pub struct MacBundleMeta {
     pub bundle_id: Option<String>,
     pub version: String,
     pub publisher: String,
+    pub icon_file: Option<String>,
 }
 
 /// Parsed metadata from a Linux `.desktop` entry file.
@@ -19,6 +29,7 @@ pub struct DesktopEntryMeta {
     pub name: String,
     pub exec: String,
     pub try_exec: Option<String>,
+    pub icon: Option<String>,
     pub entry_type: String,
     pub no_display: bool,
     pub hidden: bool,
@@ -62,18 +73,114 @@ pub struct SnapRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct AppxRecord {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub package_full_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub publisher_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub publisher: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub install_location: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_framework: bool,
+}
+
+const KNOWN_WIN_ENV_VARS: &[&str] = &[
+    "ProgramFiles(x86)",
+    "ProgramFiles",
+    "ProgramW6432",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "ProgramData",
+    "USERPROFILE",
+    "SystemRoot",
+    "WINDIR",
+];
+
+fn expand_env_vars_with<F>(raw: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = raw.to_string();
+    for var in KNOWN_WIN_ENV_VARS {
+        let needle = format!("%{var}%");
+        let lower_out = out.to_ascii_lowercase();
+        let lower_needle = needle.to_ascii_lowercase();
+        if let Some(pos) = lower_out.find(&lower_needle) {
+            if let Some(val) = lookup(var) {
+                let mut replaced = String::with_capacity(out.len() + val.len());
+                replaced.push_str(&out[..pos]);
+                replaced.push_str(&val);
+                replaced.push_str(&out[pos + needle.len()..]);
+                out = replaced;
+            }
+        }
+    }
+    out
+}
+
+/// Normalizes a Windows registry path by trimming whitespace, stripping surrounding
+/// quotes, and expanding common `%ENV%` placeholders.
+pub fn normalize_windows_path(raw: &str) -> String {
+    let stripped = raw.trim().trim_matches('"').trim();
+    if stripped.is_empty() {
+        return String::new();
+    }
+    let expanded = expand_env_vars_with(stripped, |name| std::env::var(name).ok());
+    expanded.trim().trim_matches('"').trim().to_string()
+}
+
+/// Parses a Windows `DisplayIcon` registry value such as `"C:\Program Files\App\app.exe",0`
+/// or `C:\App\icon.ico,-101` into a clean file path.
+pub fn parse_windows_icon_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Remove quotes around whole string first, then strip optional trailing ",<index>"
+    let unquoted = if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end_q) = rest.find('"') {
+            rest[..end_q].trim().to_string()
+        } else {
+            rest.trim().to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let without_index = match unquoted.rsplit_once(',') {
+        Some((head, idx)) => {
+            let idx_trim = idx.trim();
+            let is_numeric_idx = !idx_trim.is_empty()
+                && idx_trim
+                    .trim_start_matches('-')
+                    .bytes()
+                    .all(|b| b.is_ascii_digit());
+            let head_lower = head.trim().to_ascii_lowercase();
+            if is_numeric_idx
+                || head_lower.ends_with(".exe")
+                || head_lower.ends_with(".ico")
+                || head_lower.ends_with(".dll")
+            {
+                head.trim()
+            } else {
+                unquoted.as_str()
+            }
+        }
+        None => unquoted.as_str(),
+    };
+
+    let normalized = normalize_windows_path(without_index);
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
 }
 
 /// Converts a Windows registry `InstallDate` (`YYYYMMDD`) into ISO `YYYY-MM-DD`.
@@ -125,6 +232,29 @@ pub fn parse_uninstall_command(cmd: &str) -> Option<(String, Vec<String>)> {
     let program = parts[0].clone();
     let args = parts[1..].to_vec();
     Some((program, args))
+}
+
+/// Returns true for shared Windows host executables that should not be used
+/// for app icons or broken-path heuristics.
+pub fn is_generic_windows_host(program: &str) -> bool {
+    let file_name = program
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    matches!(
+        file_name.as_str(),
+        "msiexec.exe"
+            | "msiexec"
+            | "rundll32.exe"
+            | "rundll32"
+            | "cmd.exe"
+            | "cmd"
+            | "powershell.exe"
+            | "powershell"
+            | "pwsh.exe"
+            | "explorer.exe"
+    )
 }
 
 fn split_windows_args(input: &str) -> Vec<String> {
@@ -182,7 +312,7 @@ pub fn is_valid_appx_package_name(name: &str) -> bool {
 
 /// Parses PowerShell `Get-AppxPackage | ConvertTo-Json` output (single object or array).
 pub fn parse_appx_json(raw: &str) -> Vec<AppxRecord> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
         return Vec::new();
     }
@@ -237,12 +367,14 @@ pub fn parse_info_plist_bytes(bytes: &[u8], fallback_name: &str) -> Option<MacBu
         .as_deref()
         .map(derive_publisher_from_bundle_id)
         .unwrap_or_else(|| "Unknown".to_string());
+    let icon_file = str_key("CFBundleIconFile").or_else(|| str_key("CFBundleIconName"));
 
     Some(MacBundleMeta {
         name,
         bundle_id,
         version,
         publisher,
+        icon_file,
     })
 }
 
@@ -268,7 +400,9 @@ pub fn parse_desktop_entry(content: &str, path: &Path) -> Option<DesktopEntryMet
             continue;
         }
         if let Some((k, v)) = trimmed.split_once('=') {
-            fields.entry(k.trim().to_string()).or_insert_with(|| v.trim().to_string());
+            fields
+                .entry(k.trim().to_string())
+                .or_insert_with(|| v.trim().to_string());
         }
     }
 
@@ -279,6 +413,7 @@ pub fn parse_desktop_entry(content: &str, path: &Path) -> Option<DesktopEntryMet
 
     let exec = fields.get("Exec").cloned().unwrap_or_default();
     let try_exec = fields.get("TryExec").cloned().filter(|s| !s.is_empty());
+    let icon = fields.get("Icon").cloned().filter(|s| !s.is_empty());
     let entry_type = fields
         .get("Type")
         .cloned()
@@ -307,6 +442,7 @@ pub fn parse_desktop_entry(content: &str, path: &Path) -> Option<DesktopEntryMet
         name,
         exec,
         try_exec,
+        icon,
         entry_type,
         no_display,
         hidden,
@@ -373,6 +509,21 @@ pub fn parse_dpkg_query_output(output: &str) -> Vec<DpkgRecord> {
     records
 }
 
+/// Parses `dpkg -S <files...>` batch output into a map from absolute path to owning package.
+pub fn parse_dpkg_owner_batch(output: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in output.lines() {
+        if let Some((pkg, path)) = line.split_once(':') {
+            let pkg_clean = pkg.trim().to_string();
+            let path_clean = path.trim().to_string();
+            if !pkg_clean.is_empty() && !path_clean.is_empty() {
+                map.entry(path_clean).or_insert(pkg_clean);
+            }
+        }
+    }
+    map
+}
+
 /// Parses `flatpak list --app --columns=name,application,version,origin,size`.
 pub fn parse_flatpak_list_output(output: &str) -> Vec<FlatpakRecord> {
     let mut records = Vec::new();
@@ -385,10 +536,7 @@ pub fn parse_flatpak_list_output(output: &str) -> Vec<FlatpakRecord> {
         if cols.len() < 2 {
             continue;
         }
-        let size_bytes = cols
-            .get(4)
-            .map(|s| parse_human_size(s))
-            .unwrap_or(0);
+        let size_bytes = cols.get(4).map(|s| parse_human_size(s)).unwrap_or(0);
         records.push(FlatpakRecord {
             name: cols[0].trim().to_string(),
             app_id: cols[1].trim().to_string(),
@@ -445,6 +593,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalizes_windows_paths_and_icon_strings() {
+        assert_eq!(
+            normalize_windows_path(r#" "C:\Users\HANSON\AppData\Local\LocModel" "#),
+            r"C:\Users\HANSON\AppData\Local\LocModel"
+        );
+        assert_eq!(
+            expand_env_vars_with(r"%localappdata%\Programs\App", |k| {
+                if k.eq_ignore_ascii_case("LOCALAPPDATA") {
+                    Some(r"C:\Users\Alice\AppData\Local".to_string())
+                } else {
+                    None
+                }
+            }),
+            r"C:\Users\Alice\AppData\Local\Programs\App"
+        );
+        assert_eq!(
+            parse_windows_icon_path(r#""C:\Program Files\App\app.exe",0"#).as_deref(),
+            Some(r"C:\Program Files\App\app.exe")
+        );
+        assert_eq!(
+            parse_windows_icon_path(r#"C:\App\icon.ico,-101"#).as_deref(),
+            Some(r"C:\App\icon.ico")
+        );
+        assert_eq!(
+            parse_windows_icon_path(r#""C:\App\app.exe,0""#).as_deref(),
+            Some(r"C:\App\app.exe")
+        );
+        assert!(is_generic_windows_host(r"C:\Windows\System32\msiexec.exe"));
+        assert!(!is_generic_windows_host(r"C:\Apps\LocModel\LocModel.exe"));
+    }
+
+    #[test]
     fn parses_windows_msi_and_dates() {
         let (prog, args) = rewrite_msi_uninstall(
             "MsiExec.exe /I{12345678-1234-1234-1234-1234567890AB}",
@@ -468,20 +648,29 @@ mod tests {
             Some("2026-12-19")
         );
         assert_eq!(parse_windows_install_date("20261399"), None);
-        assert!(is_valid_appx_package_name("Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe"));
+        assert!(is_valid_appx_package_name(
+            "Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe"
+        ));
         assert!(!is_valid_appx_package_name("bad; Remove-Item C:\\"));
     }
 
     #[test]
-    fn parses_appx_single_and_array_json() {
+    fn parses_appx_single_array_and_null_fields() {
         let single = r#"{"Name":"Foo","PackageFullName":"Foo_1.0_x64__abc","Version":"1.0","Publisher":"CN=Foo","InstallLocation":"C:\\Apps\\Foo","IsFramework":false}"#;
         assert_eq!(parse_appx_json(single).len(), 1);
         let arr = format!("[{single}]");
         assert_eq!(parse_appx_json(&arr)[0].name, "Foo");
+
+        let with_nulls = r#"[{"Name":"NullApp","PackageFullName":"NullApp_1.0__xyz","Version":null,"Publisher":null,"PublisherId":null,"InstallLocation":null,"IsFramework":null}]"#;
+        let parsed = parse_appx_json(with_nulls);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "NullApp");
+        assert_eq!(parsed[0].install_location, "");
+        assert!(!parsed[0].is_framework);
     }
 
     #[test]
-    fn parses_macos_info_plist() {
+    fn parses_macos_info_plist_with_icon() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -489,6 +678,7 @@ mod tests {
   <key>CFBundleDisplayName</key><string>Nova Studio</string>
   <key>CFBundleIdentifier</key><string>com.novacorp.studio</string>
   <key>CFBundleShortVersionString</key><string>2.4.1</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
 </dict>
 </plist>"#;
         let meta = parse_info_plist_bytes(xml.as_bytes(), "Fallback").unwrap();
@@ -496,6 +686,7 @@ mod tests {
         assert_eq!(meta.bundle_id.as_deref(), Some("com.novacorp.studio"));
         assert_eq!(meta.version, "2.4.1");
         assert_eq!(meta.publisher, "Novacorp");
+        assert_eq!(meta.icon_file.as_deref(), Some("AppIcon"));
     }
 
     #[test]
@@ -505,6 +696,7 @@ Type=Application
 Name=Obsidian Notes
 Exec=env GDK_BACKEND=wayland /opt/obsidian/obsidian %U
 TryExec=/opt/obsidian/obsidian
+Icon=obsidian
 Categories=Office;Utility;
 NoDisplay=false
 
@@ -512,11 +704,24 @@ NoDisplay=false
 Name=New Window
 Exec=/opt/wrong-action/bin
 "#;
-        let entry = parse_desktop_entry(desktop, Path::new("/usr/share/applications/obsidian.desktop")).unwrap();
+        let entry = parse_desktop_entry(
+            desktop,
+            Path::new("/usr/share/applications/obsidian.desktop"),
+        )
+        .unwrap();
         assert_eq!(entry.name, "Obsidian Notes");
+        assert_eq!(entry.icon.as_deref(), Some("obsidian"));
         assert_eq!(
             strip_desktop_exec_codes(&entry.exec).as_deref(),
             Some("/opt/obsidian/obsidian")
+        );
+
+        let batch = parse_dpkg_owner_batch(
+            "code: /usr/share/applications/code.desktop\nfirefox: /usr/share/applications/firefox.desktop\n",
+        );
+        assert_eq!(
+            batch.get("/usr/share/applications/code.desktop").map(String::as_str),
+            Some("code")
         );
 
         let dpkg = "firefox\t134.0\t245760\tMozilla <team@mozilla.org>\tinstall ok installed\toptional\nremoved-pkg\t1.0\t10\tBob\tdeinstall ok config-files\toptional\n";

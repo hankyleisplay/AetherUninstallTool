@@ -1,12 +1,13 @@
 import {
   AlertTriangle,
+  ArrowUpCircle,
   History,
   LayoutGrid,
   Settings,
 } from 'lucide-react';
-import { useI18n } from '../i18n';
+import { interpolate, useI18n } from '../i18n';
 import { formatBytes, formatPlatformLabel } from '../lib/format';
-import type { AppSource, NavSection } from '../types';
+import type { AppSource, NavSection, UpdateInfo } from '../types';
 import { AetherMark } from './Icons';
 
 interface SidebarProps {
@@ -21,6 +22,8 @@ interface SidebarProps {
   onSelectSource: (source: AppSource | 'all') => void;
   availableSources: Array<{ source: AppSource; count: number }>;
   isPreview: boolean;
+  updateInfo: UpdateInfo | null;
+  onOpenUpdateModal: () => void;
 }
 
 export function Sidebar({
@@ -35,6 +38,8 @@ export function Sidebar({
   onSelectSource,
   availableSources,
   isPreview,
+  updateInfo,
+  onOpenUpdateModal,
 }: SidebarProps) {
   const { t } = useI18n();
 
@@ -127,6 +132,20 @@ export function Sidebar({
       )}
 
       <div className="sidebar-footer">
+        {updateInfo?.hasUpdate && (
+          <button
+            type="button"
+            className="update-pill"
+            onClick={onOpenUpdateModal}
+          >
+            <ArrowUpCircle size={14} aria-hidden="true" />
+            <span>
+              {interpolate(t.updates.sidebarBadge, {
+                version: updateInfo.latestVersion,
+              })}
+            </span>
+          </button>
+        )}
         <div className="storage-row">
           <span className="storage-label">{t.stats.totalSize}</span>
           <span className="storage-value">{formatBytes(totalBytes)}</span>

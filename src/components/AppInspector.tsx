@@ -6,16 +6,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import { interpolate, useI18n } from '../i18n';
-import {
-  formatBytes,
-  formatDate,
-  getAppInitials,
-  getGlyphClass,
-} from '../lib/format';
+import { formatBrokenReason, formatBytes, formatDate } from '../lib/format';
 import type { InstalledApp } from '../types';
+import { AppIcon } from './AppIcon';
 
 interface AppInspectorProps {
   app: InstalledApp | null;
+  iconUrl?: string;
   onUninstall: (app: InstalledApp) => void;
   onScanLeftovers: (app: InstalledApp) => void;
   onForceRemove: (app: InstalledApp) => void;
@@ -24,6 +21,7 @@ interface AppInspectorProps {
 
 export function AppInspector({
   app,
+  iconUrl,
   onUninstall,
   onScanLeftovers,
   onForceRemove,
@@ -41,16 +39,21 @@ export function AppInspector({
   }
 
   const folderTarget = app.installLocation ?? app.desktopFile;
+  const localizedReason = formatBrokenReason(
+    app.brokenReason,
+    t.brokenReasons,
+    t.inspector.none,
+  );
 
   return (
     <aside className="inspector" aria-label={t.inspector.title}>
       <div className="inspector-header">
-        <span
-          className={`app-glyph lg ${getGlyphClass(app.name, app.isBroken)}`}
-          aria-hidden="true"
-        >
-          {getAppInitials(app.name)}
-        </span>
+        <AppIcon
+          name={app.name}
+          isBroken={app.isBroken}
+          iconUrl={iconUrl}
+          size="lg"
+        />
         <div className="inspector-title-block">
           <h2 className="inspector-app-name">{app.name}</h2>
           <p className="inspector-publisher">{app.publisher}</p>
@@ -62,7 +65,7 @@ export function AppInspector({
           <AlertTriangle size={15} aria-hidden="true" />
           <span>
             {interpolate(t.inspector.brokenWarning, {
-              reason: app.brokenReason ?? t.inspector.none,
+              reason: localizedReason,
             })}
           </span>
         </div>

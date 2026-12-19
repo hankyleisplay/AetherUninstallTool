@@ -558,6 +558,22 @@
     border: 1px solid var(--border-color);
     background-color: var(--bg-subtle);
     color: var(--text-secondary);
+    flex-shrink: 0;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  .callout > svg {
+    flex-shrink: 0;
+    margin-block-start: 2px;
+  }
+
+  .callout > span,
+  .callout > div {
+    min-inline-size: 0;
+    flex: 1 1 auto;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   .callout.danger {
@@ -576,6 +592,60 @@
     background-color: var(--safe-bg);
     color: var(--safe);
     border-color: color-mix(in srgb, var(--safe) 28%, transparent);
+  }
+
+  /* Native Extracted App Icons */
+  .app-icon-img {
+    inline-size: 32px;
+    block-size: 32px;
+    border-radius: 7px;
+    object-fit: contain;
+    flex-shrink: 0;
+    display: block;
+  }
+
+  .app-icon-img.lg {
+    inline-size: 42px;
+    block-size: 42px;
+    border-radius: 10px;
+  }
+
+  /* Sidebar Update Pill */
+  .update-pill {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    inline-size: 100%;
+    min-block-size: 30px;
+    padding: 4px 10px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    border-radius: var(--radius-sm);
+    background-color: var(--accent-soft);
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color var(--transition-fast);
+  }
+
+  .update-pill:hover {
+    background-color: color-mix(in srgb, var(--accent) 18%, var(--accent-soft));
+  }
+
+  /* Update Release Notes */
+  .release-notes {
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-color);
+    background-color: var(--bg-canvas);
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-block-size: 220px;
+    overflow-y: auto;
   }
 
   /* Option Rows inside Modals & Settings */

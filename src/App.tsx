@@ -10,6 +10,7 @@ import { Sidebar } from './components/Sidebar';
 import { ToastRegion, type ToastMessage, type ToastTone } from './components/ToastRegion';
 import { Toolbar, type QuickFilter } from './components/Toolbar';
 import { UninstallModal } from './components/UninstallModal';
+import { UpdateModal } from './components/UpdateModal';
 import { interpolate, useI18n } from './i18n';
 import { bridge, isTauriRuntime } from './lib/bridge';
 import { sortApps } from './lib/format';
@@ -24,9 +25,11 @@ import type {
   SortDirection,
   SortField,
   SystemInfo,
+  UpdateInfo,
 } from './types';
 
 const LARGE_APP_BYTES = 200 * 1024 * 1024;
+const ICON_BATCH_SIZE = 20;
 
 const DEFAULT_SETTINGS: AppSettings = {
   preferTrash: true,
@@ -34,20 +37,32 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoScanLeftovers: true,
   showSystemApps: false,
   dryRunMode: false,
+  autoCheckUpdates: true,
 };
 
 export function App() {
   const { locale, t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+
   const { mode: themeMode, systemScheme, effectiveScheme, setTheme, toggleQuickTheme } =
     useTheme();
 
   const [section, setSection] = useState<NavSection>('apps');
   const [apps, setApps] = useState<InstalledApp[]>([]);
+  const [icons, setIcons] = useState<Record<string, string>>({});
+  const requestedIconsRef = useRef<Set<string>>(new Set());
+
   const [logs, setLogs] = useState<OperationLogEntry[]>([]);
   const [backups, setBackups] = useState<BackupRecord[]>([]);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   const [loading, setLoading] = useState(true);
+
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
 
   const [query, setQuery] = useState('');
   const [quickFilter, setQuickFilter] = useState<QuickFilter>('all');
@@ -81,6 +96,7 @@ export function App() {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
+  // Stable across locale changes so toggling zh-TW <-> EN never triggers a rescan.
   const loadAll = useCallback(
     async (includeSystem: boolean, notify = false) => {
       setLoading(true);
@@ -98,13 +114,13 @@ export function App() {
         );
         if (notify) {
           pushToast(
-            interpolate(t.toast.refreshed, { count: appList.length }),
+            interpolate(tRef.current.toast.refreshed, { count: appList.length }),
             'success',
           );
         }
       } catch (err) {
         pushToast(
-          interpolate(t.toast.actionError, {
+          interpolate(tRef.current.toast.actionError, {
             error: err instanceof Error ? err.message : String(err),
           }),
           'error',
@@ -113,7 +129,53 @@ export function App() {
         setLoading(false);
       }
     },
-    [pushToast, t.toast.actionError, t.toast.refreshed],
+    [pushToast],
+  );
+
+  const handleCheckUpdates = useCallback(
+    async (silentIfCurrent = false) => {
+      setCheckingUpdates(true);
+      try {
+        const info = await bridge.checkForUpdates();
+        setUpdateInfo(info);
+        if (info.hasUpdate) {
+          setUpdateMessage(
+            interpolate(tRef.current.updates.versionTransition, {
+              current: info.currentVersion,
+              latest: info.latestVersion,
+            }),
+          );
+          if (!silentIfCurrent) {
+            setUpdateModalOpen(true);
+          }
+        } else {
+          setUpdateMessage(
+            interpolate(tRef.current.updates.upToDate, {
+              version: info.currentVersion,
+            }),
+          );
+          if (!silentIfCurrent) {
+            pushToast(
+              interpolate(tRef.current.updates.upToDate, {
+                version: info.currentVersion,
+              }),
+              'success',
+            );
+          }
+        }
+      } catch (err) {
+        const msg = interpolate(tRef.current.updates.checkFailed, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        setUpdateMessage(msg);
+        if (!silentIfCurrent) {
+          pushToast(msg, 'error');
+        }
+      } finally {
+        setCheckingUpdates(false);
+      }
+    },
+    [pushToast],
   );
 
   useEffect(() => {
@@ -123,9 +185,16 @@ export function App() {
         if (!mounted) {
           return;
         }
-        setSettings(loadedSettings);
+        const merged: AppSettings = {
+          ...DEFAULT_SETTINGS,
+          ...loadedSettings,
+        };
+        setSettings(merged);
         setSystemInfo(info);
-        void loadAll(loadedSettings.showSystemApps, false);
+        void loadAll(merged.showSystemApps, false);
+        if (merged.autoCheckUpdates) {
+          void handleCheckUpdates(true);
+        }
       })
       .catch(() => {
         if (mounted) {
@@ -135,7 +204,46 @@ export function App() {
     return () => {
       mounted = false;
     };
-  }, [loadAll]);
+  }, [loadAll, handleCheckUpdates]);
+
+  // Lazy batched native icon extraction so the app list renders instantaneously.
+  useEffect(() => {
+    const missing = apps.filter((app) => !requestedIconsRef.current.has(app.id));
+    if (missing.length === 0) {
+      return;
+    }
+    for (const app of missing) {
+      requestedIconsRef.current.add(app.id);
+    }
+
+    let cancelled = false;
+    const loadBatches = async () => {
+      for (let i = 0; i < missing.length; i += ICON_BATCH_SIZE) {
+        if (cancelled) {
+          return;
+        }
+        const slice = missing.slice(i, i + ICON_BATCH_SIZE).map((app) => ({
+          id: app.id,
+          iconSource: app.iconSource ?? null,
+          installLocation: app.installLocation ?? null,
+          uninstallCommand: app.uninstallCommand ?? null,
+        }));
+        try {
+          const batchIcons = await bridge.getAppIcons(slice);
+          if (!cancelled && Object.keys(batchIcons).length > 0) {
+            setIcons((prev) => ({ ...prev, ...batchIcons }));
+          }
+        } catch {
+          // Graceful fallback to monogram glyphs on extraction errors.
+        }
+      }
+    };
+
+    void loadBatches();
+    return () => {
+      cancelled = true;
+    };
+  }, [apps]);
 
   // Keyboard shortcut: `/` focuses the search box when no modal or input is focused
   useEffect(() => {
@@ -236,10 +344,7 @@ export function App() {
   }, [apps, section, sourceFilter, quickFilter, query, sortField, sortDirection, locale]);
 
   const activeApp = useMemo(
-    () =>
-      visibleApps.find((a) => a.id === activeAppId) ??
-      visibleApps[0] ??
-      null,
+    () => visibleApps.find((a) => a.id === activeAppId) ?? visibleApps[0] ?? null,
     [visibleApps, activeAppId],
   );
 
@@ -316,13 +421,13 @@ export function App() {
     setSettings(next);
     try {
       await bridge.updateSettings(next);
-      pushToast(t.settings.savedToast, 'success');
+      pushToast(tRef.current.settings.savedToast, 'success');
       if (prevShowSys !== next.showSystemApps) {
         await loadAll(next.showSystemApps, false);
       }
     } catch (err) {
       pushToast(
-        interpolate(t.toast.actionError, {
+        interpolate(tRef.current.toast.actionError, {
           error: err instanceof Error ? err.message : String(err),
         }),
         'error',
@@ -335,7 +440,7 @@ export function App() {
       await bridge.openPathInFileManager(path);
     } catch (err) {
       pushToast(
-        interpolate(t.toast.openFolderError, {
+        interpolate(tRef.current.toast.openFolderError, {
           error: err instanceof Error ? err.message : String(err),
         }),
         'error',
@@ -357,13 +462,13 @@ export function App() {
       );
       setSelectedIds(new Set());
       pushToast(
-        interpolate(t.toast.brokenCleaned, { count: res.cleanedCount }),
+        interpolate(tRef.current.toast.brokenCleaned, { count: res.cleanedCount }),
         res.dryRun ? 'warning' : 'success',
       );
       await loadAll(settings.showSystemApps, false);
     } catch (err) {
       pushToast(
-        interpolate(t.toast.actionError, {
+        interpolate(tRef.current.toast.actionError, {
           error: err instanceof Error ? err.message : String(err),
         }),
         'error',
@@ -381,20 +486,20 @@ export function App() {
     link.download = `aether-uninstall-logs-${new Date().toISOString().slice(0, 10)}.json`;
     link.click();
     URL.revokeObjectURL(url);
-    pushToast(t.toast.exported, 'success');
+    pushToast(tRef.current.toast.exported, 'success');
   };
 
   const handleClearLogs = async () => {
     await bridge.clearOperationLogs();
     setLogs([]);
-    pushToast(t.toast.logsCleared, 'info');
+    pushToast(tRef.current.toast.logsCleared, 'info');
   };
 
   const handleRestoreBackup = async (backupId: string) => {
     try {
       const res = await bridge.restoreBackup(backupId);
       pushToast(
-        interpolate(t.logs.restoreOk, {
+        interpolate(tRef.current.logs.restoreOk, {
           ok: res.restoredCount,
           skip: res.skippedCount,
           fail: res.failedItems.length,
@@ -404,7 +509,7 @@ export function App() {
       await loadAll(settings.showSystemApps, false);
     } catch (err) {
       pushToast(
-        interpolate(t.toast.actionError, {
+        interpolate(tRef.current.toast.actionError, {
           error: err instanceof Error ? err.message : String(err),
         }),
         'error',
@@ -415,7 +520,7 @@ export function App() {
   const handleDeleteBackup = async (backupId: string) => {
     await bridge.deleteBackup(backupId);
     setBackups((prev) => prev.filter((b) => b.id !== backupId));
-    pushToast(t.toast.backupDeleted, 'info');
+    pushToast(tRef.current.toast.backupDeleted, 'info');
   };
 
   const showInspector = section === 'apps' || section === 'broken';
@@ -437,6 +542,8 @@ export function App() {
         onSelectSource={setSourceFilter}
         availableSources={availableSources}
         isPreview={isPreview}
+        updateInfo={updateInfo}
+        onOpenUpdateModal={() => setUpdateModalOpen(true)}
       />
 
       <main className="main-pane">
@@ -471,6 +578,7 @@ export function App() {
           {showInspector && (
             <AppTable
               apps={visibleApps}
+              icons={icons}
               selectedIds={selectedIds}
               activeAppId={activeApp?.id ?? null}
               sortField={sortField}
@@ -506,6 +614,11 @@ export function App() {
               systemScheme={systemScheme}
               onThemeChange={setTheme}
               systemInfo={systemInfo}
+              updateInfo={updateInfo}
+              checkingUpdates={checkingUpdates}
+              updateMessage={updateMessage}
+              onCheckUpdates={() => void handleCheckUpdates(false)}
+              onOpenUpdateModal={() => setUpdateModalOpen(true)}
             />
           )}
         </div>
@@ -514,6 +627,7 @@ export function App() {
       {showInspector && (
         <AppInspector
           app={activeApp}
+          iconUrl={activeApp ? icons[activeApp.id] : undefined}
           onUninstall={(app) => setUninstallTargets([app])}
           onScanLeftovers={(app) => setLeftoverApp(app)}
           onForceRemove={(app) => setForceRemoveApp(app)}
@@ -578,6 +692,12 @@ export function App() {
           });
           void loadAll(settings.showSystemApps, false);
         }}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        info={updateInfo}
+        onClose={() => setUpdateModalOpen(false)}
       />
 
       <ToastRegion

@@ -1,9 +1,14 @@
 use std::collections::HashSet;
+use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
-use winreg::{HKEY, RegKey};
+use winreg::enums::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+};
+use winreg::{RegKey, HKEY};
 
 use crate::error::AppError;
 use crate::leftovers::{scan_directory_candidates, SearchRoot};
@@ -11,12 +16,45 @@ use crate::models::{
     AppSource, FailedItemError, InstalledApp, LeftoverItem, LeftoverKind, RiskLevel,
     UninstallOptions, UninstallResult,
 };
-use crate::safety::{compute_path_size, delete_path_safely, validate_registry_key};
+use crate::safety::{delete_path_safely, validate_registry_key};
 use crate::scanner::home_dir;
 use crate::scanner::parsers::{
-    is_valid_appx_package_name, parse_appx_json, parse_uninstall_command,
-    parse_windows_install_date, rewrite_msi_uninstall,
+    is_generic_windows_host, is_valid_appx_package_name, normalize_windows_path, parse_appx_json,
+    parse_uninstall_command, parse_windows_icon_path, parse_windows_install_date,
+    rewrite_msi_uninstall,
 };
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn find_first_exe_in_dir(dir: &str) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if ext.as_deref() == Some("exe") {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !name.starts_with("unins") && !name.contains("uninstall") {
+                    return Some(path.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    None
+}
 
 fn read_registry_uninstall_root(
     hive: HKEY,
@@ -65,35 +103,66 @@ fn read_registry_uninstall_root(
             .get_value("Publisher")
             .unwrap_or_else(|_| "Unknown".to_string());
         let install_date_raw: String = subkey.get_value("InstallDate").unwrap_or_default();
-        let install_location: String = subkey.get_value("InstallLocation").unwrap_or_default();
+        let install_location_raw: String = subkey.get_value("InstallLocation").unwrap_or_default();
+        let display_icon_raw: String = subkey.get_value("DisplayIcon").unwrap_or_default();
         let est_size_kb: u32 = subkey.get_value("EstimatedSize").unwrap_or(0);
         let windows_installer: u32 = subkey.get_value("WindowsInstaller").unwrap_or(0);
 
+        let install_loc = normalize_windows_path(&install_location_raw);
+        let install_loc_opt = if install_loc.is_empty() {
+            None
+        } else {
+            Some(install_loc.clone())
+        };
+
         let full_reg_key = format!(r"{hive_label}\{subkey_path}\{entry_name}");
-        let is_msi = windows_installer == 1
-            || uninstall_string.to_ascii_lowercase().contains("msiexec");
+        let is_msi =
+            windows_installer == 1 || uninstall_string.to_ascii_lowercase().contains("msiexec");
+
+        let uninstaller_exe = parse_uninstall_command(&uninstall_string)
+            .map(|(prog, _)| normalize_windows_path(&prog))
+            .filter(|p| !p.is_empty());
+        let uninstaller_is_explicit = uninstaller_exe
+            .as_deref()
+            .map(|p| p.contains('\\') && !is_generic_windows_host(p))
+            .unwrap_or(false);
+        let uninstaller_exists = uninstaller_exe
+            .as_deref()
+            .map(|p| Path::new(p).exists())
+            .unwrap_or(false);
 
         let mut is_broken = false;
         let mut broken_reason = None;
-        if !install_location.trim().is_empty() && !Path::new(install_location.trim()).exists() {
-            is_broken = true;
-            broken_reason = Some(format!("Install directory missing: {}", install_location.trim()));
-        } else if !is_msi {
-            if let Some((prog, _)) = parse_uninstall_command(&uninstall_string) {
-                if prog.contains('\\') && !Path::new(&prog).exists() {
-                    is_broken = true;
-                    broken_reason = Some(format!("Uninstaller executable missing: {prog}"));
-                }
+        if let Some(ref loc) = install_loc_opt {
+            if !Path::new(loc).exists() && !is_msi && (!uninstaller_is_explicit || !uninstaller_exists)
+            {
+                is_broken = true;
+                broken_reason = Some(format!("Install directory missing: {loc}"));
+            }
+        } else if !is_msi && uninstaller_is_explicit && !uninstaller_exists {
+            if let Some(ref prog) = uninstaller_exe {
+                is_broken = true;
+                broken_reason = Some(format!("Uninstaller executable missing: {prog}"));
             }
         }
 
-        let size_bytes = if est_size_kb > 0 {
-            (est_size_kb as u64) * 1024
-        } else if !install_location.trim().is_empty() && Path::new(install_location.trim()).is_dir() {
-            compute_path_size(Path::new(install_location.trim()))
-        } else {
-            0
-        };
+        // Resolve icon source without blocking filesystem walks
+        let icon_source = parse_windows_icon_path(&display_icon_raw)
+            .filter(|p| !is_generic_windows_host(p))
+            .or_else(|| {
+                install_loc_opt
+                    .as_deref()
+                    .filter(|loc| Path::new(loc).is_dir())
+                    .and_then(find_first_exe_in_dir)
+            })
+            .or_else(|| {
+                uninstaller_exe
+                    .clone()
+                    .filter(|p| uninstaller_is_explicit && !is_generic_windows_host(p))
+            });
+
+        // Use registry EstimatedSize directly to keep initial scan near-instant.
+        let size_bytes = (est_size_kb as u64) * 1024;
 
         apps.push(InstalledApp {
             id: format!("winreg:{full_reg_key}"),
@@ -107,11 +176,7 @@ fn read_registry_uninstall_root(
             } else {
                 AppSource::Win32
             },
-            install_location: if install_location.trim().is_empty() {
-                None
-            } else {
-                Some(install_location.trim().to_string())
-            },
+            install_location: install_loc_opt,
             uninstall_command: if uninstall_string.trim().is_empty() {
                 None
             } else {
@@ -125,6 +190,7 @@ fn read_registry_uninstall_root(
             registry_key: Some(full_reg_key),
             bundle_or_package_id: Some(entry_name),
             desktop_file: None,
+            icon_source,
             is_system: sys_component == 1,
             is_broken,
             broken_reason,
@@ -133,7 +199,7 @@ fn read_registry_uninstall_root(
     }
 }
 
-pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
+fn scan_registry_apps(include_system: bool) -> Vec<InstalledApp> {
     let mut apps = Vec::new();
     let mut seen = HashSet::new();
 
@@ -162,8 +228,14 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
         read_registry_uninstall_root(hive, label, path, flags, include_system, &mut seen, &mut apps);
     }
 
-    // Microsoft Store / Appx packages via PowerShell JSON
-    if let Ok(output) = Command::new("powershell")
+    apps
+}
+
+fn scan_appx_apps(include_system: bool) -> Vec<InstalledApp> {
+    let mut apps = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Ok(output) = hidden_command("powershell")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -174,6 +246,9 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
     {
         if output.status.success() {
             for rec in parse_appx_json(&String::from_utf8_lossy(&output.stdout)) {
+                if rec.name.trim().is_empty() || rec.package_full_name.trim().is_empty() {
+                    continue;
+                }
                 if rec.is_framework && !include_system {
                     continue;
                 }
@@ -181,19 +256,26 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
                 if !seen.insert(id.clone()) {
                     continue;
                 }
+                let loc = normalize_windows_path(&rec.install_location);
+                let install_location = if loc.is_empty() { None } else { Some(loc) };
                 apps.push(InstalledApp {
                     id,
                     name: rec.name.clone(),
-                    publisher: rec.publisher,
-                    version: rec.version,
+                    publisher: if rec.publisher.trim().is_empty() {
+                        "Microsoft Store".to_string()
+                    } else {
+                        rec.publisher
+                    },
+                    version: if rec.version.trim().is_empty() {
+                        "0.0.0".to_string()
+                    } else {
+                        rec.version
+                    },
                     install_date: None,
                     size_bytes: 0,
                     source: AppSource::Appx,
-                    install_location: if rec.install_location.is_empty() {
-                        None
-                    } else {
-                        Some(rec.install_location)
-                    },
+                    icon_source: install_location.clone(),
+                    install_location,
                     uninstall_command: Some(format!(
                         "Remove-AppxPackage -Package {}",
                         rec.package_full_name
@@ -213,6 +295,17 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
             }
         }
     }
+
+    apps
+}
+
+pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
+    let reg_handle = thread::spawn(move || scan_registry_apps(include_system));
+    let appx_handle = thread::spawn(move || scan_appx_apps(include_system));
+
+    let mut apps = reg_handle.join().unwrap_or_default();
+    let appx_apps = appx_handle.join().unwrap_or_default();
+    apps.extend(appx_apps);
 
     apps.sort_by_key(|a| a.name.to_ascii_lowercase());
     Ok(apps)
@@ -240,7 +333,6 @@ pub fn scan_app_leftovers(app: &InstalledApp) -> Result<Vec<LeftoverItem>, AppEr
 
     let mut items = scan_directory_candidates(&roots, app, home_dir().as_deref());
 
-    // Add matching HKCU/HKLM SOFTWARE subkeys
     if let Some(key) = app.registry_key.as_deref() {
         if validate_registry_key(key).is_ok() {
             items.push(LeftoverItem {
@@ -282,7 +374,7 @@ pub fn uninstall_single_app(
         if !is_valid_appx_package_name(pkg) {
             return Err(AppError::InvalidInput("Invalid Appx package name".to_string()));
         }
-        let output = Command::new("powershell")
+        let output = hidden_command("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -334,7 +426,8 @@ pub fn uninstall_single_app(
             .ok_or_else(|| AppError::CommandFailed("Failed to parse uninstall command".to_string()))?
     };
 
-    let output = Command::new(&program).args(&args).output()?;
+    let clean_prog = normalize_windows_path(&program);
+    let output = Command::new(&clean_prog).args(&args).output()?;
     let success = output.status.success();
     Ok(UninstallResult {
         app_id: app.id.clone(),
@@ -357,7 +450,7 @@ pub fn delete_registry_key_safely(key: &str, dry_run: bool) -> Result<u64, AppEr
     if dry_run {
         return Ok(0);
     }
-    let output = Command::new("reg").args(["delete", key, "/f"]).output()?;
+    let output = hidden_command("reg").args(["delete", key, "/f"]).output()?;
     if !output.status.success() {
         return Err(AppError::CommandFailed(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -376,16 +469,19 @@ pub fn force_remove_platform_entry(
     let mut freed = 0u64;
     let home = home_dir();
 
-    if let Some(loc) = app.install_location.as_deref() {
-        match delete_path_safely(Path::new(loc), prefer_trash, dry_run, home.as_deref()) {
-            Ok(bytes) => {
-                freed += bytes;
-                removed.push(loc.to_string());
+    if let Some(loc_raw) = app.install_location.as_deref() {
+        let loc = normalize_windows_path(loc_raw);
+        if !loc.is_empty() {
+            match delete_path_safely(Path::new(&loc), prefer_trash, dry_run, home.as_deref()) {
+                Ok(bytes) => {
+                    freed += bytes;
+                    removed.push(loc);
+                }
+                Err(err) => failed.push(FailedItemError {
+                    path: loc,
+                    reason: err.to_string(),
+                }),
             }
-            Err(err) => failed.push(FailedItemError {
-                path: loc.to_string(),
-                reason: err.to_string(),
-            }),
         }
     }
 

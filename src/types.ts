@@ -25,10 +25,18 @@ export interface InstalledApp {
   registryKey: string | null;
   bundleOrPackageId: string | null;
   desktopFile: string | null;
+  iconSource?: string | null;
   isSystem: boolean;
   isBroken: boolean;
   brokenReason: string | null;
   platform: string;
+}
+
+export interface IconRequest {
+  id: string;
+  iconSource?: string | null;
+  installLocation?: string | null;
+  uninstallCommand?: string | null;
 }
 
 export type LeftoverKind =
@@ -171,6 +179,7 @@ export interface AppSettings {
   autoScanLeftovers: boolean;
   showSystemApps: boolean;
   dryRunMode: boolean;
+  autoCheckUpdates: boolean;
 }
 
 export interface SystemInfo {
@@ -179,6 +188,33 @@ export interface SystemInfo {
   appVersion: string;
   backupDir: string;
   logFile: string;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string | null;
+  assetName: string | null;
+  assetSize: number | null;
+  downloadUrl: string | null;
+  expectedSha256: string | null;
+}
+
+export interface UpdateDownloadProgress {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  stage: 'downloading' | 'verifying' | 'launching' | string;
+}
+
+export interface UpdateInstallResult {
+  launched: boolean;
+  filePath: string;
+  message: string;
+  willExit: boolean;
 }
 
 export type NavSection = 'apps' | 'broken' | 'logs' | 'settings';

@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AppSettings,
   BackupRecord,
@@ -7,6 +8,7 @@ import type {
   CleanLeftoversResult,
   ForceRemoveRequest,
   ForceRemoveResult,
+  IconRequest,
   InstalledApp,
   LeftoverItem,
   OperationLogEntry,
@@ -14,11 +16,67 @@ import type {
   SystemInfo,
   UninstallOptions,
   UninstallResult,
+  UpdateDownloadProgress,
+  UpdateInfo,
+  UpdateInstallResult,
 } from '../types';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
+
+function svgIconDataUrl(bg1: string, bg2: string, glyph: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bg1}"/><stop offset="100%" stop-color="${bg2}"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/>${glyph}</svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+const MOCK_ICONS: Record<string, string> = {
+  'flatpak:org.blender.Blender': svgIconDataUrl(
+    '#f59e0b',
+    '#ea580c',
+    '<circle cx="34" cy="34" r="14" fill="#fff"/><circle cx="34" cy="34" r="7" fill="#0284c7"/><path d="M16 26l14 4M20 18l16 6" stroke="#fff" stroke-width="5" stroke-linecap="round"/>',
+  ),
+  'deb:code': svgIconDataUrl(
+    '#0284c7',
+    '#0369a1',
+    '<path d="M42 14l8 4v28l-8 4L16 24l6-4 20 18V14zm-26 26l8-8-8-8v16z" fill="#fff"/>',
+  ),
+  'macapp:/Applications/Figma.app': svgIconDataUrl(
+    '#1e293b',
+    '#0f172a',
+    '<circle cx="24" cy="20" r="7" fill="#f97316"/><circle cx="38" cy="20" r="7" fill="#fb7185"/><circle cx="24" cy="33" r="7" fill="#38bdf8"/><circle cx="38" cy="33" r="7" fill="#22c55e"/><path d="M24 39a7 7 0 107 7v-7h-7z" fill="#14b8a6"/>',
+  ),
+  'win32:obsidian': svgIconDataUrl(
+    '#334155',
+    '#0f172a',
+    '<polygon points="34,10 48,26 42,50 26,54 16,38 22,18" fill="#38bdf8"/><polygon points="34,10 48,26 32,34 22,18" fill="#7dd3fc"/><polygon points="32,34 42,50 26,54" fill="#0284c7"/>',
+  ),
+  'appimage:/home/demo/Applications/Krita.AppImage': svgIconDataUrl(
+    '#0ea5e9',
+    '#0284c7',
+    '<circle cx="32" cy="32" r="18" fill="#f8fafc"/><path d="M18 44c6-14 14-20 28-24-4 14-10 22-28 24z" fill="#0f172a"/><circle cx="24" cy="24" r="6" fill="#f59e0b"/>',
+  ),
+  'snap:spotify': svgIconDataUrl(
+    '#16a34a',
+    '#15803d',
+    '<circle cx="32" cy="32" r="20" fill="#052e16"/><path d="M20 26c9-3 18-2 25 2M22 33c7-2 15-1 21 2M24 40c5-1 11-1 16 1" stroke="#4ade80" stroke-width="3.6" stroke-linecap="round" fill="none"/>',
+  ),
+  'msi:7zip': svgIconDataUrl(
+    '#1e3a5f',
+    '#0c4a6e',
+    '<rect x="14" y="16" width="36" height="32" rx="6" fill="#f8fafc"/><path d="M20 25h12l-7 16h-4l6-12h-7v-4zm16 0h10v4l-6 8h6v4H35v-4l6-8h-5v-4z" fill="#0f172a"/>',
+  ),
+  'desktop:/home/demo/.local/share/applications/legacy-player.desktop': svgIconDataUrl(
+    '#b91c1c',
+    '#7f1d1d',
+    '<polygon points="24,18 46,32 24,46" fill="#fecaca"/>',
+  ),
+  'deb:gnome-system-monitor': svgIconDataUrl(
+    '#0f766e',
+    '#115e59',
+    '<rect x="12" y="16" width="40" height="32" rx="5" fill="#042f2e"/><path d="M16 34h7l4-10 6 18 4-8h11" stroke="#34d399" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  ),
+};
 
 const INITIAL_MOCK_APPS: InstalledApp[] = [
   {
@@ -35,6 +93,7 @@ const INITIAL_MOCK_APPS: InstalledApp[] = [
     registryKey: null,
     bundleOrPackageId: 'org.blender.Blender',
     desktopFile: null,
+    iconSource: 'org.blender.Blender',
     isSystem: false,
     isBroken: false,
     brokenReason: null,
@@ -54,6 +113,7 @@ const INITIAL_MOCK_APPS: InstalledApp[] = [
     registryKey: null,
     bundleOrPackageId: 'code',
     desktopFile: '/usr/share/applications/code.desktop',
+    iconSource: 'code',
     isSystem: false,
     isBroken: false,
     brokenReason: null,
@@ -73,6 +133,7 @@ const INITIAL_MOCK_APPS: InstalledApp[] = [
     registryKey: null,
     bundleOrPackageId: 'com.figma.Desktop',
     desktopFile: null,
+    iconSource: '/Applications/Figma.app/Contents/Resources/electron.icns',
     isSystem: false,
     isBroken: false,
     brokenReason: null,
@@ -87,11 +148,14 @@ const INITIAL_MOCK_APPS: InstalledApp[] = [
     sizeBytes: 248_900_000,
     source: 'win32',
     installLocation: 'C:\\Users\\Demo\\AppData\\Local\\Programs\\Obsidian',
-    uninstallCommand: '"C:\\Users\\Demo\\AppData\\Local\\Programs\\Obsidian\\Uninstall Obsidian.exe" /currentuser',
-    quietUninstallCommand: '"C:\\Users\\Demo\\AppData\\Local\\Programs\\Obsidian\\Uninstall Obsidian.exe" /S',
+    uninstallCommand:
+      '"C:\\Users\\Demo\\AppData\\Local\\Programs\\Obsidian\\Uninstall Obsidian.exe" /currentuser',
+    quietUninstallCommand:
+      '"C:\\Users\\Demo\\AppData\\Local\\Programs\\Obsidian\\Uninstall Obsidian.exe" /S',
     registryKey: 'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Obsidian',
     bundleOrPackageId: 'Obsidian',
     desktopFile: null,
+    iconSource: 'C:\\Users\\Demo\\AppData\\Local\\Programs\\Obsidian\\Obsidian.exe',
     isSystem: false,
     isBroken: false,
     brokenReason: null,
@@ -111,6 +175,7 @@ const INITIAL_MOCK_APPS: InstalledApp[] = [
     registryKey: null,
     bundleOrPackageId: 'org.kde.krita',
     desktopFile: '/home/demo/.local/share/applications/krita.desktop',
+    iconSource: 'krita',
     isSystem: false,
     isBroken: false,
     brokenReason: null,
@@ -130,6 +195,7 @@ const INITIAL_MOCK_APPS: InstalledApp[] = [
     registryKey: null,
     bundleOrPackageId: 'spotify',
     desktopFile: null,
+    iconSource: 'spotify',
     isSystem: false,
     isBroken: false,
     brokenReason: null,
@@ -149,6 +215,7 @@ const INITIAL_MOCK_APPS: InstalledApp[] = [
     registryKey: 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\7-Zip',
     bundleOrPackageId: '{23170F69-40C1-2702-2409-000001000000}',
     desktopFile: null,
+    iconSource: 'C:\\Program Files\\7-Zip\\7zFM.exe',
     isSystem: false,
     isBroken: false,
     brokenReason: null,
@@ -162,15 +229,17 @@ const INITIAL_MOCK_APPS: InstalledApp[] = [
     installDate: '2025-12-01',
     sizeBytes: 42_000_000,
     source: 'desktopEntry',
-    installLocation: '/opt/legacy-player',
+    installLocation: 'C:\\Users\\HANSON\\AppData\\Local\\Programs\\LegacyAudioPlayerWithVeryLongDirectoryName',
     uninstallCommand: null,
     quietUninstallCommand: null,
     registryKey: null,
     bundleOrPackageId: 'legacy-player',
     desktopFile: '/home/demo/.local/share/applications/legacy-player.desktop',
+    iconSource: 'legacy-player',
     isSystem: false,
     isBroken: true,
-    brokenReason: 'Target executable missing: /opt/legacy-player/bin/player',
+    brokenReason:
+      'Install directory missing: C:\\Users\\HANSON\\AppData\\Local\\Programs\\LegacyAudioPlayerWithVeryLongDirectoryName',
     platform: 'linux',
   },
   {
@@ -187,6 +256,7 @@ const INITIAL_MOCK_APPS: InstalledApp[] = [
     registryKey: null,
     bundleOrPackageId: 'gnome-system-monitor',
     desktopFile: '/usr/share/applications/gnome-system-monitor.desktop',
+    iconSource: 'gnome-system-monitor',
     isSystem: true,
     isBroken: false,
     brokenReason: null,
@@ -283,6 +353,7 @@ function createInitialMockState(): MockState {
       autoScanLeftovers: true,
       showSystemApps: false,
       dryRunMode: false,
+      autoCheckUpdates: true,
     },
   };
 }
@@ -313,7 +384,7 @@ export const bridge = {
     return {
       os: 'linux',
       arch: 'x86_64',
-      appVersion: '0.1.0',
+      appVersion: '0.2.0',
       backupDir: '~/.local/share/aetheruninstalltool/backups',
       logFile: '~/.local/share/aetheruninstalltool/logs.jsonl',
     };
@@ -324,6 +395,23 @@ export const bridge = {
       return invoke<InstalledApp[]>('list_installed_apps', { includeSystem });
     }
     return mockState.apps.filter((app) => includeSystem || !app.isSystem);
+  },
+
+  async getAppIcons(requests: IconRequest[]): Promise<Record<string, string>> {
+    if (requests.length === 0) {
+      return {};
+    }
+    if (isTauriRuntime()) {
+      return invoke<Record<string, string>>('get_app_icons', { requests });
+    }
+    const out: Record<string, string> = {};
+    for (const req of requests) {
+      const icon = MOCK_ICONS[req.id];
+      if (icon) {
+        out[req.id] = icon;
+      }
+    }
+    return out;
   },
 
   async scanLeftovers(app: InstalledApp): Promise<LeftoverItem[]> {
@@ -615,5 +703,63 @@ export const bridge = {
       return invoke<void>('open_path_in_file_manager', { path });
     }
     await delay(50);
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke<void>('open_external_url', { url });
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+  },
+
+  async checkForUpdates(): Promise<UpdateInfo> {
+    if (isTauriRuntime()) {
+      return invoke<UpdateInfo>('check_for_updates');
+    }
+    await delay(100);
+    return {
+      currentVersion: '0.2.0',
+      latestVersion: '0.2.0',
+      hasUpdate: false,
+      releaseNotes: '',
+      releaseUrl: 'https://github.com/hankyleisplay/AetherUninstallTool/releases/latest',
+      publishedAt: null,
+      assetName: null,
+      assetSize: null,
+      downloadUrl: null,
+      expectedSha256: null,
+    };
+  },
+
+  async downloadAndInstallUpdate(
+    downloadUrl: string,
+    assetName: string,
+    expectedSha256: string | null,
+  ): Promise<UpdateInstallResult> {
+    if (isTauriRuntime()) {
+      return invoke<UpdateInstallResult>('download_and_install_update', {
+        downloadUrl,
+        assetName,
+        expectedSha256,
+      });
+    }
+    await delay(300);
+    return {
+      launched: false,
+      filePath: assetName,
+      message: 'Preview mode simulation: installer download skipped.',
+      willExit: false,
+    };
+  },
+
+  async onUpdateProgress(
+    handler: (progress: UpdateDownloadProgress) => void,
+  ): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<UpdateDownloadProgress>('update-progress', (event) => {
+        handler(event.payload);
+      });
+    }
+    return () => {};
   },
 };

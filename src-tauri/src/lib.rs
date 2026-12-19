@@ -1,10 +1,15 @@
 pub mod commands;
 pub mod error;
+pub mod icons;
 pub mod leftovers;
 pub mod models;
 pub mod safety;
 pub mod scanner;
 pub mod storage;
+pub mod updater;
+
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 use commands::AppState;
 use storage::StorageManager;
@@ -15,10 +20,14 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState { storage })
+        .manage(AppState {
+            storage,
+            icon_cache: Mutex::new(HashMap::new()),
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_system_info,
             commands::list_installed_apps,
+            commands::get_app_icons,
             commands::scan_leftovers,
             commands::uninstall_app,
             commands::batch_uninstall,
@@ -33,6 +42,9 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::open_path_in_file_manager,
+            commands::open_external_url,
+            commands::check_for_updates,
+            commands::download_and_install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aether Uninstaller");

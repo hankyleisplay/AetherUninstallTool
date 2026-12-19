@@ -12,8 +12,8 @@ use crate::models::{
 use crate::safety::{compute_path_size, delete_path_safely};
 use crate::scanner::home_dir;
 use crate::scanner::parsers::{
-    parse_desktop_entry, parse_dpkg_query_output, parse_flatpak_list_output,
-    parse_snap_list_output, strip_desktop_exec_codes,
+    parse_desktop_entry, parse_dpkg_owner_batch, parse_dpkg_query_output,
+    parse_flatpak_list_output, parse_snap_list_output, strip_desktop_exec_codes,
 };
 
 fn command_exists(bin: &str) -> bool {
@@ -31,20 +31,25 @@ fn command_exists(bin: &str) -> bool {
     false
 }
 
-fn find_dpkg_owner(path: &Path) -> Option<String> {
-    let output = Command::new("dpkg")
-        .args(["-S", &path.to_string_lossy()])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+/// Resolves owning Debian packages for all system desktop files in a single `dpkg -S` call.
+fn find_dpkg_owners_batch(paths: &[PathBuf]) -> HashMap<String, String> {
+    if paths.is_empty() || !command_exists("dpkg") {
+        return HashMap::new();
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .next()
-        .and_then(|line| line.split_once(':'))
-        .map(|(pkg, _)| pkg.trim().to_string())
+    let mut map = HashMap::new();
+    for chunk in paths.chunks(120) {
+        let mut cmd = Command::new("dpkg");
+        cmd.arg("-S");
+        for path in chunk {
+            cmd.arg(path);
+        }
+        if let Ok(output) = cmd.output() {
+            // `dpkg -S` exits non-zero if even one file is unowned, yet stdout still contains matches.
+            let parsed = parse_dpkg_owner_batch(&String::from_utf8_lossy(&output.stdout));
+            map.extend(parsed);
+        }
+    }
+    map
 }
 
 fn load_dpkg_map() -> HashMap<String, crate::scanner::parsers::DpkgRecord> {
@@ -74,7 +79,11 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
     // 1. Flatpak apps
     if command_exists("flatpak") {
         if let Ok(out) = Command::new("flatpak")
-            .args(["list", "--app", "--columns=name,application,version,origin,size"])
+            .args([
+                "list",
+                "--app",
+                "--columns=name,application,version,origin,size",
+            ])
             .output()
         {
             if out.status.success() {
@@ -98,8 +107,9 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
                             rec.app_id
                         )),
                         registry_key: None,
-                        bundle_or_package_id: Some(rec.app_id),
+                        bundle_or_package_id: Some(rec.app_id.clone()),
                         desktop_file: None,
+                        icon_source: Some(rec.app_id),
                         is_system: false,
                         is_broken: false,
                         broken_reason: None,
@@ -141,8 +151,9 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
                             rec.name
                         )),
                         registry_key: None,
-                        bundle_or_package_id: Some(rec.name),
+                        bundle_or_package_id: Some(rec.name.clone()),
                         desktop_file: None,
+                        icon_source: Some(rec.name),
                         is_system,
                         is_broken: false,
                         broken_reason: None,
@@ -153,11 +164,15 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
         }
     }
 
-    // 3. Desktop entries (user + system)
-    let mut desktop_dirs: Vec<(PathBuf, bool)> = vec![(PathBuf::from("/usr/share/applications"), false)];
+    // 3. Desktop entries (user + system), with batched `dpkg -S` owner lookup
+    let mut desktop_dirs: Vec<(PathBuf, bool)> =
+        vec![(PathBuf::from("/usr/share/applications"), false)];
     if let Some(home) = home_dir() {
         desktop_dirs.push((home.join(".local/share/applications"), true));
     }
+
+    let mut parsed_entries = Vec::new();
+    let mut system_desktop_paths = Vec::new();
 
     for (dir, is_user_dir) in desktop_dirs {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -180,116 +195,128 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
             if meta.flatpak_id.is_some() || meta.snap_name.is_some() {
                 continue;
             }
-
-            let target_bin = meta
-                .try_exec
-                .clone()
-                .or_else(|| strip_desktop_exec_codes(&meta.exec));
-
-            let is_broken = match &target_bin {
-                Some(bin) => !command_exists(bin),
-                None => true,
-            };
-            let broken_reason = if is_broken {
-                Some(format!(
-                    "Target executable missing: {}",
-                    target_bin.as_deref().unwrap_or("<empty Exec>")
-                ))
-            } else {
-                None
-            };
-
-            let is_system = meta.no_display && !is_broken;
-            if is_system && !include_system {
-                continue;
+            if !is_user_dir {
+                system_desktop_paths.push(path.clone());
             }
+            parsed_entries.push((path, is_user_dir, meta));
+        }
+    }
 
-            let owner_pkg = if !is_user_dir {
-                find_dpkg_owner(&path)
-            } else {
-                None
-            };
+    let owner_map = find_dpkg_owners_batch(&system_desktop_paths);
 
-            let (source, version, publisher, size_bytes, uninstall_cmd, quiet_cmd, pkg_id) =
-                if let Some(pkg) = owner_pkg {
-                    if let Some(rec) = dpkg_map.get(&pkg) {
-                        let id_key = format!("deb:{pkg}");
-                        if !seen_ids.insert(id_key.clone()) {
-                            continue;
-                        }
-                        let pub_name = rec
-                            .maintainer
-                            .split('<')
-                            .next()
-                            .unwrap_or(&rec.maintainer)
-                            .trim()
-                            .to_string();
-                        (
-                            AppSource::DebPackage,
-                            rec.version.clone(),
-                            if pub_name.is_empty() {
-                                "Debian/Ubuntu".to_string()
-                            } else {
-                                pub_name
-                            },
-                            rec.size_bytes,
-                            Some(format!("pkexec apt-get remove -y {pkg}")),
-                            Some(format!("pkexec apt-get purge -y {pkg}")),
-                            Some(pkg),
-                        )
-                    } else {
-                        (
-                            AppSource::DesktopEntry,
-                            "1.0".to_string(),
-                            "Local".to_string(),
-                            compute_path_size(&path),
-                            None,
-                            None,
-                            meta.startup_wm_class.clone(),
-                        )
+    for (path, is_user_dir, meta) in parsed_entries {
+        let target_bin = meta
+            .try_exec
+            .clone()
+            .or_else(|| strip_desktop_exec_codes(&meta.exec));
+
+        let is_broken = match &target_bin {
+            Some(bin) => !command_exists(bin),
+            None => true,
+        };
+        let broken_reason = if is_broken {
+            Some(format!(
+                "Target executable missing: {}",
+                target_bin.as_deref().unwrap_or("<empty Exec>")
+            ))
+        } else {
+            None
+        };
+
+        let is_system = meta.no_display && !is_broken;
+        if is_system && !include_system {
+            continue;
+        }
+
+        let owner_pkg = if !is_user_dir {
+            owner_map.get(&meta.path).cloned()
+        } else {
+            None
+        };
+
+        let (source, version, publisher, size_bytes, uninstall_cmd, quiet_cmd, pkg_id) =
+            if let Some(pkg) = owner_pkg {
+                if let Some(rec) = dpkg_map.get(&pkg) {
+                    let id_key = format!("deb:{pkg}");
+                    if !seen_ids.insert(id_key) {
+                        continue;
                     }
+                    let pub_name = rec
+                        .maintainer
+                        .split('<')
+                        .next()
+                        .unwrap_or(&rec.maintainer)
+                        .trim()
+                        .to_string();
+                    (
+                        AppSource::DebPackage,
+                        rec.version.clone(),
+                        if pub_name.is_empty() {
+                            "Debian/Ubuntu".to_string()
+                        } else {
+                            pub_name
+                        },
+                        rec.size_bytes,
+                        Some(format!("pkexec apt-get remove -y {pkg}")),
+                        Some(format!("pkexec apt-get purge -y {pkg}")),
+                        Some(pkg),
+                    )
                 } else {
                     (
                         AppSource::DesktopEntry,
                         "1.0".to_string(),
-                        "User".to_string(),
+                        "Local".to_string(),
                         compute_path_size(&path),
                         None,
                         None,
                         meta.startup_wm_class.clone(),
                     )
-                };
+                }
+            } else {
+                (
+                    AppSource::DesktopEntry,
+                    "1.0".to_string(),
+                    "User".to_string(),
+                    compute_path_size(&path),
+                    None,
+                    None,
+                    meta.startup_wm_class.clone(),
+                )
+            };
 
-            let id = format!("desktop:{}", path.to_string_lossy());
-            if !seen_ids.insert(id.clone()) {
-                continue;
-            }
-            apps.push(InstalledApp {
-                id,
-                name: meta.name,
-                publisher,
-                version,
-                install_date: None,
-                size_bytes,
-                source,
-                install_location: target_bin.and_then(|b| {
-                    if b.contains('/') {
-                        Path::new(&b).parent().map(|p| p.to_string_lossy().to_string())
-                    } else {
-                        None
-                    }
-                }),
-                uninstall_command: uninstall_cmd,
-                quiet_uninstall_command: quiet_cmd,
-                registry_key: None,
-                bundle_or_package_id: pkg_id,
-                desktop_file: Some(meta.path),
-                is_system,
-                is_broken,
-                broken_reason,
-                platform: "linux".to_string(),
-            });
+        let id = format!("desktop:{}", path.to_string_lossy());
+        if !seen_ids.insert(id.clone()) {
+            continue;
         }
+        let icon_source = meta.icon.clone().or_else(|| pkg_id.clone());
+        apps.push(InstalledApp {
+            id,
+            name: meta.name,
+            publisher,
+            version,
+            install_date: None,
+            size_bytes,
+            source,
+            install_location: target_bin.and_then(|b| {
+                if b.contains('/') {
+                    Path::new(&b)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            }),
+            uninstall_command: uninstall_cmd,
+            quiet_uninstall_command: quiet_cmd,
+            registry_key: None,
+            bundle_or_package_id: pkg_id,
+            desktop_file: Some(meta.path),
+            icon_source,
+            is_system,
+            is_broken,
+            broken_reason,
+            platform: "linux".to_string(),
+        });
     }
 
     // 4. AppImage files in ~/Applications
@@ -329,6 +356,7 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
                     registry_key: None,
                     bundle_or_package_id: None,
                     desktop_file: None,
+                    icon_source: None,
                     is_system: false,
                     is_broken: false,
                     broken_reason: None,
@@ -373,6 +401,7 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
                 registry_key: None,
                 bundle_or_package_id: Some(rec.package.clone()),
                 desktop_file: None,
+                icon_source: Some(rec.package.clone()),
                 is_system: rec.priority == "required" || rec.priority == "important",
                 is_broken: false,
                 broken_reason: None,

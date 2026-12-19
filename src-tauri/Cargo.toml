@@ -1,6 +1,6 @@
 [package]
 name = "aether-uninstall-tool"
-version = "0.1.0"
+version = "0.2.0"
 description = "Cross-platform application uninstaller and leftover cleaner"
 authors = ["hankyleisplay"]
 license = "GPL-3.0-only"
@@ -27,9 +27,18 @@ directories = "6.0"
 trash = "5.4"
 plist = "1.10"
 shlex = "2.0"
+base64 = "0.23"
+reqwest = { version = "0.13", features = ["json"] }
+semver = "1.0"
+sha2 = "0.11"
+hex = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+windows-icons = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+icns = "0.5"
 
 [dev-dependencies]
 tempfile = "3"

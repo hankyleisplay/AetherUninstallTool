@@ -1,6 +1,6 @@
-import { Monitor, Moon, Sun } from 'lucide-react';
+import { Download, Monitor, Moon, RefreshCw, Sun } from 'lucide-react';
 import { interpolate, useI18n } from '../i18n';
-import type { AppSettings, Locale, SystemInfo, ThemeMode } from '../types';
+import type { AppSettings, Locale, SystemInfo, ThemeMode, UpdateInfo } from '../types';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -9,6 +9,11 @@ interface SettingsViewProps {
   systemScheme: 'light' | 'dark';
   onThemeChange: (next: ThemeMode) => void;
   systemInfo: SystemInfo | null;
+  updateInfo: UpdateInfo | null;
+  checkingUpdates: boolean;
+  updateMessage: string | null;
+  onCheckUpdates: () => void;
+  onOpenUpdateModal: () => void;
 }
 
 export function SettingsView({
@@ -18,6 +23,11 @@ export function SettingsView({
   systemScheme,
   onThemeChange,
   systemInfo,
+  updateInfo,
+  checkingUpdates,
+  updateMessage,
+  onCheckUpdates,
+  onOpenUpdateModal,
 }: SettingsViewProps) {
   const { locale, setLocale, t } = useI18n();
 
@@ -97,6 +107,70 @@ export function SettingsView({
               ))}
             </div>
           </div>
+        </div>
+      </section>
+
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">{t.settings.updatesTitle}</h2>
+            <p className="panel-desc">{t.settings.updatesDesc}</p>
+          </div>
+          <div className="header-controls">
+            {updateInfo?.hasUpdate && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={onOpenUpdateModal}
+              >
+                <Download size={14} aria-hidden="true" />
+                <span>
+                  {interpolate(t.updates.sidebarBadge, {
+                    version: updateInfo.latestVersion,
+                  })}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn"
+              disabled={checkingUpdates}
+              onClick={onCheckUpdates}
+            >
+              <RefreshCw
+                size={14}
+                aria-hidden="true"
+                className={checkingUpdates ? 'spin' : undefined}
+              />
+              <span>
+                {checkingUpdates ? t.updates.checking : t.updates.checkNow}
+              </span>
+            </button>
+          </div>
+        </div>
+        <div className="panel-body">
+          <label className="option-row">
+            <div className="option-copy">
+              <span className="option-title">{t.settings.autoCheckUpdates}</span>
+              <span className="option-desc">
+                {t.settings.autoCheckUpdatesDesc}
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              className="option-checkbox"
+              checked={settings.autoCheckUpdates}
+              onChange={() => toggle('autoCheckUpdates')}
+            />
+          </label>
+          {updateMessage && (
+            <div
+              className={`callout ${updateInfo?.hasUpdate ? 'safe' : ''}`}
+              role="status"
+            >
+              <span>{updateMessage}</span>
+            </div>
+          )}
         </div>
       </section>
 

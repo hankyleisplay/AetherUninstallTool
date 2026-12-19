@@ -8,16 +8,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import { interpolate, useI18n } from '../i18n';
-import {
-  formatBytes,
-  formatDate,
-  getAppInitials,
-  getGlyphClass,
-} from '../lib/format';
+import { formatBytes, formatDate } from '../lib/format';
 import type { InstalledApp, SortDirection, SortField } from '../types';
+import { AppIcon } from './AppIcon';
 
 interface AppTableProps {
   apps: InstalledApp[];
+  icons: Record<string, string>;
   selectedIds: Set<string>;
   activeAppId: string | null;
   sortField: SortField;
@@ -35,6 +32,7 @@ interface AppTableProps {
 
 export function AppTable({
   apps,
+  icons,
   selectedIds,
   activeAppId,
   sortField,
@@ -231,12 +229,11 @@ export function AppTable({
                   </td>
                   <td>
                     <div className="app-cell">
-                      <span
-                        className={`app-glyph ${getGlyphClass(app.name, app.isBroken)}`}
-                        aria-hidden="true"
-                      >
-                        {getAppInitials(app.name)}
-                      </span>
+                      <AppIcon
+                        name={app.name}
+                        isBroken={app.isBroken}
+                        iconUrl={icons[app.id]}
+                      />
                       <div className="app-cell-meta">
                         <div className="app-cell-title-row">
                           <span className="app-name">{app.name}</span>

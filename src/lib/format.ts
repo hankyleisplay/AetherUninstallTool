@@ -122,3 +122,28 @@ export function formatPlatformLabel(os: string): string {
       return os;
   }
 }
+
+export function formatBrokenReason(
+  reason: string | null,
+  labels: {
+    installDirMissing: string;
+    uninstallerMissing: string;
+    targetExecMissing: string;
+  },
+  fallback: string,
+): string {
+  if (!reason) {
+    return fallback;
+  }
+  const mappings: Array<[string, string]> = [
+    ['Install directory missing:', labels.installDirMissing],
+    ['Uninstaller executable missing:', labels.uninstallerMissing],
+    ['Target executable missing:', labels.targetExecMissing],
+  ];
+  for (const [prefix, localized] of mappings) {
+    if (reason.startsWith(prefix)) {
+      return `${localized}${reason.slice(prefix.length).trim()}`;
+    }
+  }
+  return reason;
+}
