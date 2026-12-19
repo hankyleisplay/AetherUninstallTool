@@ -1,0 +1,264 @@
+use serde::{Deserialize, Serialize};
+
+/// Origin/package format of an installed application across platforms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AppSource {
+    Win32,
+    Msi,
+    Appx,
+    MacApp,
+    HomebrewCask,
+    DebPackage,
+    Flatpak,
+    Snap,
+    AppImage,
+    DesktopEntry,
+    Unknown,
+}
+
+/// Normalized installed application record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledApp {
+    pub id: String,
+    pub name: String,
+    pub publisher: String,
+    pub version: String,
+    pub install_date: Option<String>,
+    pub size_bytes: u64,
+    pub source: AppSource,
+    pub install_location: Option<String>,
+    pub uninstall_command: Option<String>,
+    pub quiet_uninstall_command: Option<String>,
+    pub registry_key: Option<String>,
+    pub bundle_or_package_id: Option<String>,
+    pub desktop_file: Option<String>,
+    pub is_system: bool,
+    pub is_broken: bool,
+    pub broken_reason: Option<String>,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LeftoverKind {
+    Directory,
+    File,
+    Cache,
+    Config,
+    RegistryKey,
+    Shortcut,
+    LaunchAgent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RiskLevel {
+    Safe,
+    Caution,
+    High,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftoverItem {
+    pub id: String,
+    pub path: String,
+    pub kind: LeftoverKind,
+    pub risk: RiskLevel,
+    pub size_bytes: u64,
+    pub reason: String,
+    pub selected_by_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallOptions {
+    pub silent: bool,
+    pub purge_config: bool,
+    pub prefer_trash: bool,
+    pub create_backup: bool,
+    pub dry_run: bool,
+}
+
+impl Default for UninstallOptions {
+    fn default() -> Self {
+        Self {
+            silent: false,
+            purge_config: false,
+            prefer_trash: true,
+            create_backup: true,
+            dry_run: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallResult {
+    pub app_id: String,
+    pub app_name: String,
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub message: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchUninstallResult {
+    pub results: Vec<UninstallResult>,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub freed_bytes: u64,
+    pub backup_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanLeftoversRequest {
+    pub app_name: String,
+    pub items: Vec<LeftoverItem>,
+    pub prefer_trash: bool,
+    pub create_backup: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedItemError {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanLeftoversResult {
+    pub cleaned_count: usize,
+    pub failed_items: Vec<FailedItemError>,
+    pub freed_bytes: u64,
+    pub backup_id: Option<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForceRemoveRequest {
+    pub app: InstalledApp,
+    pub leftovers: Vec<LeftoverItem>,
+    pub prefer_trash: bool,
+    pub create_backup: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForceRemoveResult {
+    pub app_id: String,
+    pub app_name: String,
+    pub removed_paths: Vec<String>,
+    pub failed_items: Vec<FailedItemError>,
+    pub freed_bytes: u64,
+    pub backup_id: Option<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupItemRecord {
+    pub original_path: String,
+    pub stored_rel_path: Option<String>,
+    pub kind: LeftoverKind,
+    pub size_bytes: u64,
+    pub metadata_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRecord {
+    pub id: String,
+    pub created_at: String,
+    pub app_name: String,
+    pub action: OperationAction,
+    pub item_count: usize,
+    pub total_size_bytes: u64,
+    pub items: Vec<BackupItemRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreBackupResult {
+    pub backup_id: String,
+    pub restored_count: usize,
+    pub skipped_count: usize,
+    pub failed_items: Vec<FailedItemError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OperationStatus {
+    Success,
+    Partial,
+    Failed,
+    Simulated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OperationAction {
+    Uninstall,
+    BatchUninstall,
+    CleanLeftovers,
+    ForceRemove,
+    RemoveBroken,
+    RestoreBackup,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationLogEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub action: OperationAction,
+    pub app_name: String,
+    pub status: OperationStatus,
+    pub freed_bytes: u64,
+    pub item_count: usize,
+    pub backup_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub prefer_trash: bool,
+    pub auto_backup: bool,
+    pub auto_scan_leftovers: bool,
+    pub show_system_apps: bool,
+    pub dry_run_mode: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            prefer_trash: true,
+            auto_backup: true,
+            auto_scan_leftovers: true,
+            show_system_apps: false,
+            dry_run_mode: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemInfo {
+    pub os: String,
+    pub arch: String,
+    pub app_version: String,
+    pub backup_dir: String,
+    pub log_file: String,
+}

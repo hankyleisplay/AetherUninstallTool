@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-TW">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        const saved = localStorage.getItem('aether-color-scheme');
+        if (saved === 'light' || saved === 'dark') {
+          document.querySelector('meta[name="color-scheme"]').content = saved;
+        }
+      } catch {}
+    </script>
+    <meta
+      name="description"
+      content="Aether Uninstaller — 跨平台應用程式解除安裝、深度殘留掃描、安全回收與備份還原工具"
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230c6e9e'/%3E%3Cpolygon points='16,6 8,25 12,25 18,10' fill='%23f8fcff'/%3E%3Cpolygon points='16,6 24,25 20,25 14,10' fill='%23bae6fd'/%3E%3Crect x='12' y='18.2' width='8' height='2.4' rx='1.2' fill='%23ffffff'/%3E%3C/svg%3E"
+    />
+    <title>Aether Uninstaller — 應用程式解除安裝與深度清理工具</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

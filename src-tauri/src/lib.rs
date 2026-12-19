@@ -1,0 +1,39 @@
+pub mod commands;
+pub mod error;
+pub mod leftovers;
+pub mod models;
+pub mod safety;
+pub mod scanner;
+pub mod storage;
+
+use commands::AppState;
+use storage::StorageManager;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let storage = StorageManager::new().expect("failed to initialize application storage");
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(AppState { storage })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_system_info,
+            commands::list_installed_apps,
+            commands::scan_leftovers,
+            commands::uninstall_app,
+            commands::batch_uninstall,
+            commands::clean_leftovers,
+            commands::force_remove_app,
+            commands::remove_broken_entries,
+            commands::list_backups,
+            commands::restore_backup,
+            commands::delete_backup,
+            commands::list_operation_logs,
+            commands::clear_operation_logs,
+            commands::get_settings,
+            commands::update_settings,
+            commands::open_path_in_file_manager,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Aether Uninstaller");
+}

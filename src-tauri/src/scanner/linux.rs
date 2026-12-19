@@ -1,0 +1,611 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::error::AppError;
+use crate::leftovers::{scan_directory_candidates, SearchRoot};
+use crate::models::{
+    AppSource, FailedItemError, InstalledApp, LeftoverItem, LeftoverKind, RiskLevel,
+    UninstallOptions, UninstallResult,
+};
+use crate::safety::{compute_path_size, delete_path_safely};
+use crate::scanner::home_dir;
+use crate::scanner::parsers::{
+    parse_desktop_entry, parse_dpkg_query_output, parse_flatpak_list_output,
+    parse_snap_list_output, strip_desktop_exec_codes,
+};
+
+fn command_exists(bin: &str) -> bool {
+    if bin.contains('/') {
+        return Path::new(bin).exists();
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':') {
+            let candidate = Path::new(dir).join(bin);
+            if candidate.exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_dpkg_owner(path: &Path) -> Option<String> {
+    let output = Command::new("dpkg")
+        .args(["-S", &path.to_string_lossy()])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .next()
+        .and_then(|line| line.split_once(':'))
+        .map(|(pkg, _)| pkg.trim().to_string())
+}
+
+fn load_dpkg_map() -> HashMap<String, crate::scanner::parsers::DpkgRecord> {
+    let output = Command::new("dpkg-query")
+        .args([
+            "-W",
+            "-f=${Package}\t${Version}\t${Installed-Size}\t${Maintainer}\t${Status}\t${Priority}\n",
+        ])
+        .output();
+    let Ok(out) = output else {
+        return HashMap::new();
+    };
+    if !out.status.success() {
+        return HashMap::new();
+    }
+    parse_dpkg_query_output(&String::from_utf8_lossy(&out.stdout))
+        .into_iter()
+        .map(|rec| (rec.package.clone(), rec))
+        .collect()
+}
+
+pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
+    let mut apps = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let dpkg_map = load_dpkg_map();
+
+    // 1. Flatpak apps
+    if command_exists("flatpak") {
+        if let Ok(out) = Command::new("flatpak")
+            .args(["list", "--app", "--columns=name,application,version,origin,size"])
+            .output()
+        {
+            if out.status.success() {
+                for rec in parse_flatpak_list_output(&String::from_utf8_lossy(&out.stdout)) {
+                    let id = format!("flatpak:{}", rec.app_id);
+                    if !seen_ids.insert(id.clone()) {
+                        continue;
+                    }
+                    apps.push(InstalledApp {
+                        id,
+                        name: rec.name,
+                        publisher: rec.origin,
+                        version: rec.version,
+                        install_date: None,
+                        size_bytes: rec.size_bytes,
+                        source: AppSource::Flatpak,
+                        install_location: None,
+                        uninstall_command: Some(format!("flatpak uninstall -y {}", rec.app_id)),
+                        quiet_uninstall_command: Some(format!(
+                            "flatpak uninstall -y --noninteractive {}",
+                            rec.app_id
+                        )),
+                        registry_key: None,
+                        bundle_or_package_id: Some(rec.app_id),
+                        desktop_file: None,
+                        is_system: false,
+                        is_broken: false,
+                        broken_reason: None,
+                        platform: "linux".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Snap apps
+    if command_exists("snap") {
+        if let Ok(out) = Command::new("snap").args(["list"]).output() {
+            if out.status.success() {
+                for rec in parse_snap_list_output(&String::from_utf8_lossy(&out.stdout)) {
+                    let id = format!("snap:{}", rec.name);
+                    if !seen_ids.insert(id.clone()) {
+                        continue;
+                    }
+                    let is_system = rec.name == "bare"
+                        || rec.name == "core"
+                        || rec.name.starts_with("core2")
+                        || rec.name == "snapd";
+                    if is_system && !include_system {
+                        continue;
+                    }
+                    apps.push(InstalledApp {
+                        id,
+                        name: rec.name.clone(),
+                        publisher: rec.publisher,
+                        version: rec.version,
+                        install_date: None,
+                        size_bytes: 0,
+                        source: AppSource::Snap,
+                        install_location: Some(format!("/snap/{}", rec.name)),
+                        uninstall_command: Some(format!("pkexec snap remove {}", rec.name)),
+                        quiet_uninstall_command: Some(format!(
+                            "pkexec snap remove --purge {}",
+                            rec.name
+                        )),
+                        registry_key: None,
+                        bundle_or_package_id: Some(rec.name),
+                        desktop_file: None,
+                        is_system,
+                        is_broken: false,
+                        broken_reason: None,
+                        platform: "linux".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Desktop entries (user + system)
+    let mut desktop_dirs: Vec<(PathBuf, bool)> = vec![(PathBuf::from("/usr/share/applications"), false)];
+    if let Some(home) = home_dir() {
+        desktop_dirs.push((home.join(".local/share/applications"), true));
+    }
+
+    for (dir, is_user_dir) in desktop_dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(meta) = parse_desktop_entry(&content, &path) else {
+                continue;
+            };
+            if meta.entry_type != "Application" || meta.hidden {
+                continue;
+            }
+            if meta.flatpak_id.is_some() || meta.snap_name.is_some() {
+                continue;
+            }
+
+            let target_bin = meta
+                .try_exec
+                .clone()
+                .or_else(|| strip_desktop_exec_codes(&meta.exec));
+
+            let is_broken = match &target_bin {
+                Some(bin) => !command_exists(bin),
+                None => true,
+            };
+            let broken_reason = if is_broken {
+                Some(format!(
+                    "Target executable missing: {}",
+                    target_bin.as_deref().unwrap_or("<empty Exec>")
+                ))
+            } else {
+                None
+            };
+
+            let is_system = meta.no_display && !is_broken;
+            if is_system && !include_system {
+                continue;
+            }
+
+            let owner_pkg = if !is_user_dir {
+                find_dpkg_owner(&path)
+            } else {
+                None
+            };
+
+            let (source, version, publisher, size_bytes, uninstall_cmd, quiet_cmd, pkg_id) =
+                if let Some(pkg) = owner_pkg {
+                    if let Some(rec) = dpkg_map.get(&pkg) {
+                        let id_key = format!("deb:{pkg}");
+                        if !seen_ids.insert(id_key.clone()) {
+                            continue;
+                        }
+                        let pub_name = rec
+                            .maintainer
+                            .split('<')
+                            .next()
+                            .unwrap_or(&rec.maintainer)
+                            .trim()
+                            .to_string();
+                        (
+                            AppSource::DebPackage,
+                            rec.version.clone(),
+                            if pub_name.is_empty() {
+                                "Debian/Ubuntu".to_string()
+                            } else {
+                                pub_name
+                            },
+                            rec.size_bytes,
+                            Some(format!("pkexec apt-get remove -y {pkg}")),
+                            Some(format!("pkexec apt-get purge -y {pkg}")),
+                            Some(pkg),
+                        )
+                    } else {
+                        (
+                            AppSource::DesktopEntry,
+                            "1.0".to_string(),
+                            "Local".to_string(),
+                            compute_path_size(&path),
+                            None,
+                            None,
+                            meta.startup_wm_class.clone(),
+                        )
+                    }
+                } else {
+                    (
+                        AppSource::DesktopEntry,
+                        "1.0".to_string(),
+                        "User".to_string(),
+                        compute_path_size(&path),
+                        None,
+                        None,
+                        meta.startup_wm_class.clone(),
+                    )
+                };
+
+            let id = format!("desktop:{}", path.to_string_lossy());
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            apps.push(InstalledApp {
+                id,
+                name: meta.name,
+                publisher,
+                version,
+                install_date: None,
+                size_bytes,
+                source,
+                install_location: target_bin.and_then(|b| {
+                    if b.contains('/') {
+                        Path::new(&b).parent().map(|p| p.to_string_lossy().to_string())
+                    } else {
+                        None
+                    }
+                }),
+                uninstall_command: uninstall_cmd,
+                quiet_uninstall_command: quiet_cmd,
+                registry_key: None,
+                bundle_or_package_id: pkg_id,
+                desktop_file: Some(meta.path),
+                is_system,
+                is_broken,
+                broken_reason,
+                platform: "linux".to_string(),
+            });
+        }
+    }
+
+    // 4. AppImage files in ~/Applications
+    if let Some(home) = home_dir() {
+        let appimage_dir = home.join("Applications");
+        if let Ok(entries) = fs::read_dir(&appimage_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                if ext.as_deref() != Some("appimage") {
+                    continue;
+                }
+                let id = format!("appimage:{}", path.to_string_lossy());
+                if !seen_ids.insert(id.clone()) {
+                    continue;
+                }
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("AppImage")
+                    .to_string();
+                let size_bytes = compute_path_size(&path);
+                apps.push(InstalledApp {
+                    id,
+                    name,
+                    publisher: "AppImage".to_string(),
+                    version: "Portable".to_string(),
+                    install_date: None,
+                    size_bytes,
+                    source: AppSource::AppImage,
+                    install_location: Some(path.to_string_lossy().to_string()),
+                    uninstall_command: None,
+                    quiet_uninstall_command: None,
+                    registry_key: None,
+                    bundle_or_package_id: None,
+                    desktop_file: None,
+                    is_system: false,
+                    is_broken: false,
+                    broken_reason: None,
+                    platform: "linux".to_string(),
+                });
+            }
+        }
+    }
+
+    // 5. Fallback for headless/minimal Linux machines: show optional dpkg packages
+    if include_system || apps.is_empty() {
+        for rec in dpkg_map.values() {
+            if !include_system && (rec.priority == "required" || rec.priority == "important") {
+                continue;
+            }
+            let id = format!("deb:{}", rec.package);
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            let pub_name = rec
+                .maintainer
+                .split('<')
+                .next()
+                .unwrap_or(&rec.maintainer)
+                .trim()
+                .to_string();
+            apps.push(InstalledApp {
+                id,
+                name: rec.package.clone(),
+                publisher: if pub_name.is_empty() {
+                    "Debian/Ubuntu".to_string()
+                } else {
+                    pub_name
+                },
+                version: rec.version.clone(),
+                install_date: None,
+                size_bytes: rec.size_bytes,
+                source: AppSource::DebPackage,
+                install_location: None,
+                uninstall_command: Some(format!("pkexec apt-get remove -y {}", rec.package)),
+                quiet_uninstall_command: Some(format!("pkexec apt-get purge -y {}", rec.package)),
+                registry_key: None,
+                bundle_or_package_id: Some(rec.package.clone()),
+                desktop_file: None,
+                is_system: rec.priority == "required" || rec.priority == "important",
+                is_broken: false,
+                broken_reason: None,
+                platform: "linux".to_string(),
+            });
+            if !include_system && apps.len() >= 120 {
+                break;
+            }
+        }
+    }
+
+    apps.sort_by_key(|a| a.name.to_ascii_lowercase());
+    Ok(apps)
+}
+
+pub fn scan_app_leftovers(app: &InstalledApp) -> Result<Vec<LeftoverItem>, AppError> {
+    let Some(home) = home_dir() else {
+        return Ok(Vec::new());
+    };
+    let roots = vec![
+        SearchRoot {
+            path: home.join(".config"),
+            kind: LeftoverKind::Config,
+            default_risk: RiskLevel::Caution,
+            label: "User config (~/.config)".to_string(),
+            recurse_one_level: true,
+        },
+        SearchRoot {
+            path: home.join(".cache"),
+            kind: LeftoverKind::Cache,
+            default_risk: RiskLevel::Safe,
+            label: "User cache (~/.cache)".to_string(),
+            recurse_one_level: true,
+        },
+        SearchRoot {
+            path: home.join(".local/share"),
+            kind: LeftoverKind::Directory,
+            default_risk: RiskLevel::Caution,
+            label: "User data (~/.local/share)".to_string(),
+            recurse_one_level: true,
+        },
+        SearchRoot {
+            path: home.join(".local/state"),
+            kind: LeftoverKind::Cache,
+            default_risk: RiskLevel::Safe,
+            label: "User state (~/.local/state)".to_string(),
+            recurse_one_level: true,
+        },
+        SearchRoot {
+            path: home.join(".var/app"),
+            kind: LeftoverKind::Directory,
+            default_risk: RiskLevel::Caution,
+            label: "Flatpak app data (~/.var/app)".to_string(),
+            recurse_one_level: false,
+        },
+        SearchRoot {
+            path: home.join(".local/share/applications"),
+            kind: LeftoverKind::Shortcut,
+            default_risk: RiskLevel::Safe,
+            label: "Desktop shortcut".to_string(),
+            recurse_one_level: false,
+        },
+    ];
+    Ok(scan_directory_candidates(&roots, app, Some(&home)))
+}
+
+pub fn uninstall_single_app(
+    app: &InstalledApp,
+    options: &UninstallOptions,
+) -> Result<UninstallResult, AppError> {
+    if options.dry_run {
+        return Ok(UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: true,
+            exit_code: Some(0),
+            message: format!("Simulated uninstall of {}", app.name),
+            stdout: String::new(),
+            stderr: String::new(),
+            dry_run: true,
+        });
+    }
+
+    let home = home_dir();
+    match app.source {
+        AppSource::Flatpak => {
+            let Some(app_id) = app.bundle_or_package_id.as_deref() else {
+                return Err(AppError::InvalidInput("Missing Flatpak app ID".to_string()));
+            };
+            let mut cmd = Command::new("flatpak");
+            cmd.args(["uninstall", "-y"]);
+            if options.silent {
+                cmd.arg("--noninteractive");
+            }
+            if options.purge_config {
+                cmd.arg("--delete-data");
+            }
+            cmd.arg(app_id);
+            run_command_result(app, cmd)
+        }
+        AppSource::Snap => {
+            let Some(snap_name) = app.bundle_or_package_id.as_deref() else {
+                return Err(AppError::InvalidInput("Missing Snap name".to_string()));
+            };
+            let mut cmd = Command::new("pkexec");
+            cmd.args(["snap", "remove"]);
+            if options.purge_config {
+                cmd.arg("--purge");
+            }
+            cmd.arg(snap_name);
+            run_command_result(app, cmd)
+        }
+        AppSource::DebPackage => {
+            let Some(pkg) = app.bundle_or_package_id.as_deref() else {
+                return Err(AppError::InvalidInput("Missing package name".to_string()));
+            };
+            let action = if options.purge_config {
+                "purge"
+            } else {
+                "remove"
+            };
+            let mut cmd = Command::new("pkexec");
+            cmd.args(["apt-get", action, "-y", pkg]);
+            run_command_result(app, cmd)
+        }
+        AppSource::AppImage => {
+            let Some(loc) = app.install_location.as_deref() else {
+                return Err(AppError::InvalidInput("Missing AppImage path".to_string()));
+            };
+            delete_path_safely(Path::new(loc), options.prefer_trash, false, home.as_deref())?;
+            Ok(UninstallResult {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                success: true,
+                exit_code: Some(0),
+                message: format!("Removed AppImage: {loc}"),
+                stdout: String::new(),
+                stderr: String::new(),
+                dry_run: false,
+            })
+        }
+        AppSource::DesktopEntry => {
+            if let Some(desktop) = app.desktop_file.as_deref() {
+                delete_path_safely(
+                    Path::new(desktop),
+                    options.prefer_trash,
+                    false,
+                    home.as_deref(),
+                )?;
+                return Ok(UninstallResult {
+                    app_id: app.id.clone(),
+                    app_name: app.name.clone(),
+                    success: true,
+                    exit_code: Some(0),
+                    message: format!("Removed desktop entry: {desktop}"),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    dry_run: false,
+                });
+            }
+            Err(AppError::CommandFailed(
+                "No uninstall command available for this desktop entry".to_string(),
+            ))
+        }
+        _ => Err(AppError::CommandFailed(format!(
+            "Unsupported Linux app source: {:?}",
+            app.source
+        ))),
+    }
+}
+
+fn run_command_result(app: &InstalledApp, mut cmd: Command) -> Result<UninstallResult, AppError> {
+    let output = cmd.output()?;
+    let success = output.status.success();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Ok(UninstallResult {
+        app_id: app.id.clone(),
+        app_name: app.name.clone(),
+        success,
+        exit_code: output.status.code(),
+        message: if success {
+            format!("Successfully uninstalled {}", app.name)
+        } else if !stderr.is_empty() {
+            stderr.clone()
+        } else {
+            format!("Uninstaller exited with status {:?}", output.status.code())
+        },
+        stdout,
+        stderr,
+        dry_run: false,
+    })
+}
+
+pub fn force_remove_platform_entry(
+    app: &InstalledApp,
+    prefer_trash: bool,
+    dry_run: bool,
+) -> (Vec<String>, Vec<FailedItemError>, u64) {
+    let mut removed = Vec::new();
+    let mut failed = Vec::new();
+    let mut freed = 0u64;
+    let home = home_dir();
+
+    if let Some(desktop) = app.desktop_file.as_deref() {
+        let p = Path::new(desktop);
+        match delete_path_safely(p, prefer_trash, dry_run, home.as_deref()) {
+            Ok(bytes) => {
+                freed += bytes;
+                removed.push(desktop.to_string());
+            }
+            Err(err) => failed.push(FailedItemError {
+                path: desktop.to_string(),
+                reason: err.to_string(),
+            }),
+        }
+    }
+
+    if app.source == AppSource::AppImage {
+        if let Some(loc) = app.install_location.as_deref() {
+            let p = Path::new(loc);
+            match delete_path_safely(p, prefer_trash, dry_run, home.as_deref()) {
+                Ok(bytes) => {
+                    freed += bytes;
+                    removed.push(loc.to_string());
+                }
+                Err(err) => failed.push(FailedItemError {
+                    path: loc.to_string(),
+                    reason: err.to_string(),
+                }),
+            }
+        }
+    }
+
+    (removed, failed, freed)
+}

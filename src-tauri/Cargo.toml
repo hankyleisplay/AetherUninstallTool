@@ -1,0 +1,35 @@
+[package]
+name = "aether-uninstall-tool"
+version = "0.1.0"
+description = "Cross-platform application uninstaller and leftover cleaner"
+authors = ["hankyleisplay"]
+license = "GPL-3.0-only"
+edition = "2021"
+rust-version = "1.92"
+
+[lib]
+name = "aether_uninstall_tool_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.1", features = [] }
+tauri-plugin-opener = "2.7.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2.5"
+directories = "6.0"
+trash = "5.4"
+plist = "1.10"
+shlex = "2.0"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[dev-dependencies]
+tempfile = "3"
