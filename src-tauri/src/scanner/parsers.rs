@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer};
 
@@ -69,6 +70,15 @@ pub struct SnapRecord {
     pub notes: String,
 }
 
+/// Parsed metadata from a Windows `AppxManifest.xml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppxManifestMeta {
+    pub display_name: Option<String>,
+    pub publisher_display_name: Option<String>,
+    pub logo_paths: Vec<String>,
+    pub app_list_entry_none: bool,
+}
+
 /// Parsed record from Windows `Get-AppxPackage`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -77,6 +87,8 @@ pub struct AppxRecord {
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub package_full_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub package_family_name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub publisher_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -87,50 +99,67 @@ pub struct AppxRecord {
     pub install_location: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_framework: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub non_removable: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub signature_kind: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_resource_package: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start_app_name: String,
 }
 
-const KNOWN_WIN_ENV_VARS: &[&str] = &[
-    "ProgramFiles(x86)",
-    "ProgramFiles",
-    "ProgramW6432",
-    "LOCALAPPDATA",
-    "APPDATA",
-    "ProgramData",
-    "USERPROFILE",
-    "SystemRoot",
-    "WINDIR",
-];
-
-fn expand_env_vars_with<F>(raw: &str, lookup: F) -> String
+/// Single-pass `%ENV%` expander supporting arbitrary variable names and repeated occurrences.
+pub fn expand_all_env_vars_with<F>(raw: &str, lookup: F) -> String
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut out = raw.to_string();
-    for var in KNOWN_WIN_ENV_VARS {
-        let needle = format!("%{var}%");
-        let lower_out = out.to_ascii_lowercase();
-        let lower_needle = needle.to_ascii_lowercase();
-        if let Some(pos) = lower_out.find(&lower_needle) {
-            if let Some(val) = lookup(var) {
-                let mut replaced = String::with_capacity(out.len() + val.len());
-                replaced.push_str(&out[..pos]);
-                replaced.push_str(&val);
-                replaced.push_str(&out[pos + needle.len()..]);
-                out = replaced;
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = raw[i + 1..].find('%') {
+                let end = i + 1 + rel_end;
+                let var_name = &raw[i + 1..end];
+                let valid_name = !var_name.is_empty()
+                    && var_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'(' | b')'));
+                if valid_name {
+                    if let Some(val) = lookup(var_name) {
+                        out.push_str(&val);
+                        i = end + 1;
+                        continue;
+                    }
+                }
             }
         }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
+
     out
 }
 
+fn lookup_env_case_insensitive(name: &str) -> Option<String> {
+    std::env::var(name).ok().or_else(|| {
+        std::env::vars()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    })
+}
+
 /// Normalizes a Windows registry path by trimming whitespace, stripping surrounding
-/// quotes, and expanding common `%ENV%` placeholders.
+/// quotes, and expanding all `%ENV%` placeholders.
 pub fn normalize_windows_path(raw: &str) -> String {
     let stripped = raw.trim().trim_matches('"').trim();
     if stripped.is_empty() {
         return String::new();
     }
-    let expanded = expand_env_vars_with(stripped, |name| std::env::var(name).ok());
+    let expanded = expand_all_env_vars_with(stripped, lookup_env_case_insensitive);
     expanded.trim().trim_matches('"').trim().to_string()
 }
 
@@ -198,31 +227,61 @@ pub fn parse_windows_install_date(raw: &str) -> Option<String> {
     Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 
+const WIN_EXEC_EXTENSIONS: &[&str] = &[".exe", ".msi", ".bat", ".cmd", ".vbs", ".msc"];
+
+fn find_exec_ext_boundary(input: &str) -> Option<usize> {
+    let lower = input.to_ascii_lowercase();
+    let mut best: Option<usize> = None;
+
+    for ext in WIN_EXEC_EXTENSIONS {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(ext) {
+            let idx = search_from + rel;
+            let end = idx + ext.len();
+            let valid_boundary = end == input.len() || input.as_bytes()[end].is_ascii_whitespace();
+            if valid_boundary {
+                best = Some(match best {
+                    Some(prev) => prev.min(end),
+                    None => end,
+                });
+                break;
+            }
+            search_from = end;
+        }
+    }
+
+    best
+}
+
 /// Parses a Windows uninstall command string into `(program, args)`.
-/// Handles quoted paths like `"C:\Program Files\App\unins000.exe" /SILENT`.
+/// Expands `%ENV%` placeholders first, handles quoted paths (including quotes wrapping
+/// both path and arguments), and matches `.exe`/`.msi`/`.bat`/`.cmd`/`.vbs`/`.msc`.
 pub fn parse_uninstall_command(cmd: &str) -> Option<(String, Vec<String>)> {
-    let trimmed = cmd.trim();
+    let expanded = expand_all_env_vars_with(cmd.trim(), lookup_env_case_insensitive);
+    let trimmed = expanded.trim();
     if trimmed.is_empty() {
         return None;
     }
 
     if let Some(rest) = trimmed.strip_prefix('"') {
         let end_quote = rest.find('"')?;
-        let program = rest[..end_quote].to_string();
+        let inner = rest[..end_quote].trim();
         let tail = rest[end_quote + 1..].trim();
-        let args = split_windows_args(tail);
-        return Some((program, args));
+        if let Some(split_at) = find_exec_ext_boundary(inner) {
+            if split_at < inner.len() && tail.is_empty() {
+                let program = inner[..split_at].trim().to_string();
+                let mut args = split_windows_args(inner[split_at..].trim());
+                args.extend(split_windows_args(tail));
+                return Some((program, args));
+            }
+        }
+        return Some((inner.to_string(), split_windows_args(tail)));
     }
 
-    // If unquoted and ends with .exe before spaces (common legacy Windows entries)
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(exe_idx) = lower.find(".exe") {
-        let split_at = exe_idx + 4;
-        if split_at == trimmed.len() || trimmed.as_bytes()[split_at].is_ascii_whitespace() {
-            let program = trimmed[..split_at].to_string();
-            let tail = trimmed[split_at..].trim();
-            return Some((program, split_windows_args(tail)));
-        }
+    if let Some(split_at) = find_exec_ext_boundary(trimmed) {
+        let program = trimmed[..split_at].trim().to_string();
+        let tail = trimmed[split_at..].trim();
+        return Some((program, split_windows_args(tail)));
     }
 
     let parts = split_windows_args(trimmed);
@@ -232,6 +291,91 @@ pub fn parse_uninstall_command(cmd: &str) -> Option<(String, Vec<String>)> {
     let program = parts[0].clone();
     let args = parts[1..].to_vec();
     Some((program, args))
+}
+
+/// Swaps `\Program Files (x86)\` <-> `\Program Files\` (preserving separators) for
+/// WOW6432Node stale registry entries.
+pub fn mirror_program_files_path(path: &str) -> Option<String> {
+    let lower = path.to_ascii_lowercase();
+    if let Some(pos) = lower.find("program files (x86)") {
+        let end = pos + "program files (x86)".len();
+        return Some(format!("{}Program Files{}", &path[..pos], &path[end..]));
+    }
+    if let Some(pos) = lower.find("program files") {
+        let end = pos + "program files".len();
+        let next = path.as_bytes().get(end).copied();
+        if matches!(next, Some(b'\\') | Some(b'/') | None) {
+            return Some(format!(
+                "{}Program Files (x86){}",
+                &path[..pos],
+                &path[end..]
+            ));
+        }
+    }
+    None
+}
+
+fn is_windows_absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'))
+        || path.starts_with(r"\\")
+        || path.starts_with('/')
+}
+
+fn join_windows_like_path(base: &str, rel: &str) -> PathBuf {
+    let sep = if base.contains('\\') { '\\' } else { '/' };
+    let clean_base = base.trim_end_matches(['\\', '/']);
+    let clean_rel = rel.trim_start_matches(['\\', '/']);
+    let mut joined = clean_base.to_string();
+    joined.push(sep);
+    if sep == '\\' {
+        joined.push_str(&clean_rel.replace('/', "\\"));
+    } else {
+        joined.push_str(&clean_rel.replace('\\', "/"));
+    }
+    PathBuf::from(joined)
+}
+
+/// Normalizes a Windows uninstaller executable path, resolving relative paths against
+/// `install_location` and checking mirrored `Program Files` paths if the file is missing.
+pub fn resolve_windows_uninstaller_path(program: &str, install_location: Option<&str>) -> String {
+    let norm = normalize_windows_path(program);
+    if norm.is_empty() {
+        return norm;
+    }
+
+    if is_windows_absolute_path(&norm) {
+        if Path::new(&norm).is_file() {
+            return norm;
+        }
+        if let Some(mirrored) = mirror_program_files_path(&norm) {
+            if Path::new(&mirrored).is_file() {
+                return mirrored;
+            }
+        }
+        return norm;
+    }
+
+    if let Some(loc_raw) = install_location {
+        let loc = normalize_windows_path(loc_raw);
+        if !loc.is_empty() {
+            let joined = join_windows_like_path(&loc, &norm);
+            if joined.is_file() {
+                return joined.to_string_lossy().to_string();
+            }
+            if let Some(mirrored_loc) = mirror_program_files_path(&loc) {
+                let mirrored_joined = join_windows_like_path(&mirrored_loc, &norm);
+                if mirrored_joined.is_file() {
+                    return mirrored_joined.to_string_lossy().to_string();
+                }
+            }
+            if norm.contains(['\\', '/']) {
+                return joined.to_string_lossy().to_string();
+            }
+        }
+    }
+
+    norm
 }
 
 /// Returns true for shared Windows host executables that should not be used
@@ -255,6 +399,684 @@ pub fn is_generic_windows_host(program: &str) -> bool {
             | "pwsh.exe"
             | "explorer.exe"
     )
+}
+
+/// Returns true if `raw` is a GUID / UUID string (with or without surrounding `{}`).
+pub fn is_guid_like(raw: &str) -> bool {
+    let mut s = raw.trim();
+    if let Some(inner) = s.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+        s = inner.trim();
+    }
+    if s.len() != 36 {
+        return false;
+    }
+    s.bytes().enumerate().all(|(idx, b)| {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    })
+}
+
+fn extract_dn_field(dn: &str, key: &str) -> Option<String> {
+    let target = format!("{key}=");
+    for (idx, _) in dn.char_indices() {
+        let at_segment_start = idx == 0 || matches!(dn.as_bytes()[idx - 1], b',' | b';' | b' ');
+        if at_segment_start
+            && dn.len() >= idx + target.len()
+            && dn[idx..idx + target.len()].eq_ignore_ascii_case(&target)
+        {
+            let rest = &dn[idx + target.len()..];
+            let val = if let Some(after_q) = rest.strip_prefix('"') {
+                after_q.split('"').next().unwrap_or("").trim()
+            } else {
+                rest.split(',').next().unwrap_or("").trim()
+            };
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a human-readable publisher name from an X.509 distinguished name
+/// such as `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, C=US`.
+pub fn clean_x509_publisher(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !trimmed.contains('=') {
+        return if is_guid_like(trimmed) {
+            String::new()
+        } else {
+            trimmed.to_string()
+        };
+    }
+
+    if let Some(cn) = extract_dn_field(trimmed, "CN") {
+        if !is_guid_like(&cn) {
+            return cn;
+        }
+    }
+    if let Some(org) = extract_dn_field(trimmed, "O") {
+        if !is_guid_like(&org) {
+            return org;
+        }
+    }
+    String::new()
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn clean_manifest_display_value(raw: &str) -> Option<String> {
+    let unescaped = unescape_xml_entities(raw.trim());
+    let val = unescaped.trim();
+    if val.is_empty() {
+        return None;
+    }
+    let lower = val.to_ascii_lowercase();
+    if lower.starts_with("ms-resource:") || val.starts_with("@{") || is_guid_like(val) {
+        return None;
+    }
+    Some(val.to_string())
+}
+
+fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let lower = xml.to_ascii_lowercase();
+    let open_lower = open_prefix.to_ascii_lowercase();
+    let close_lower = close_tag.to_ascii_lowercase();
+
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(&open_lower) {
+        let start = search_from + rel;
+        let after_name = start + open_lower.len();
+        let next_byte = lower.as_bytes().get(after_name).copied();
+        if !matches!(next_byte, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')) {
+            search_from = after_name;
+            continue;
+        }
+        let Some(rel_gt) = xml[after_name..].find('>') else {
+            break;
+        };
+        let content_start = after_name + rel_gt + 1;
+        if xml[..content_start].ends_with("/>") {
+            search_from = content_start;
+            continue;
+        }
+        let Some(rel_close) = lower[content_start..].find(&close_lower) else {
+            break;
+        };
+        let content = xml[content_start..content_start + rel_close].trim();
+        return Some(unescape_xml_entities(content));
+    }
+    None
+}
+
+fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let needle = format!("{}=", attr.to_ascii_lowercase());
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let valid_prev = start == 0
+            || matches!(
+                lower.as_bytes()[start - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'<'
+            );
+        if !valid_prev {
+            search_from = start + needle.len();
+            continue;
+        }
+        let val_start = start + needle.len();
+        let quote = xml.as_bytes().get(val_start).copied();
+        if matches!(quote, Some(b'"') | Some(b'\'')) {
+            let q = quote.unwrap() as char;
+            let rest = &xml[val_start + 1..];
+            if let Some(end_q) = rest.find(q) {
+                let raw_val = rest[..end_q].trim();
+                if !raw_val.is_empty() {
+                    return Some(unescape_xml_entities(raw_val));
+                }
+            }
+        }
+        search_from = val_start;
+    }
+    None
+}
+
+fn push_unique_logo(list: &mut Vec<String>, candidate: Option<String>) {
+    if let Some(path) = candidate {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && !list.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+            list.push(trimmed.to_string());
+        }
+    }
+}
+
+/// Parses key metadata from a Windows `AppxManifest.xml` without pulling an XML crate.
+pub fn parse_appx_manifest_xml(xml: &str) -> AppxManifestMeta {
+    let properties_slice = {
+        let lower = xml.to_ascii_lowercase();
+        if let Some(start) = lower.find("<properties>") {
+            let body_start = start + "<properties>".len();
+            lower[body_start..]
+                .find("</properties>")
+                .map(|rel_end| &xml[body_start..body_start + rel_end])
+                .unwrap_or(&xml[body_start..])
+        } else {
+            xml
+        }
+    };
+
+    let display_name = extract_xml_tag_text(properties_slice, "DisplayName")
+        .and_then(|s| clean_manifest_display_value(&s))
+        .or_else(|| {
+            extract_xml_attr(xml, "DisplayName").and_then(|s| clean_manifest_display_value(&s))
+        });
+
+    let publisher_display_name = extract_xml_tag_text(properties_slice, "PublisherDisplayName")
+        .and_then(|s| clean_manifest_display_value(&s));
+
+    let mut logo_paths = Vec::new();
+    push_unique_logo(&mut logo_paths, extract_xml_attr(xml, "Square44x44Logo"));
+    push_unique_logo(&mut logo_paths, extract_xml_attr(xml, "Square150x150Logo"));
+    push_unique_logo(&mut logo_paths, extract_xml_tag_text(properties_slice, "Logo"));
+    if logo_paths.is_empty() {
+        push_unique_logo(&mut logo_paths, extract_xml_tag_text(xml, "Logo"));
+    }
+
+    let app_list_entry_none = extract_xml_attr(xml, "AppListEntry")
+        .map(|v| v.eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+
+    AppxManifestMeta {
+        display_name,
+        publisher_display_name,
+        logo_paths,
+        app_list_entry_none,
+    }
+}
+
+fn score_mrt_asset_name(lower_stem: &str) -> Option<u32> {
+    if lower_stem.contains("contrast-white") || lower_stem.contains("contrast-black") {
+        return None;
+    }
+    let has_unplated = lower_stem.contains("altform-unplated");
+    let mut score = 10u32;
+
+    if lower_stem.contains("targetsize-48") {
+        score = if has_unplated { 180 } else { 140 };
+    } else if lower_stem.contains("targetsize-64") {
+        score = if has_unplated { 178 } else { 138 };
+    } else if lower_stem.contains("targetsize-96") {
+        score = if has_unplated { 176 } else { 136 };
+    } else if lower_stem.contains("targetsize-256") {
+        score = if has_unplated { 150 } else { 125 };
+    } else if lower_stem.contains("scale-200") {
+        score = 110;
+    } else if lower_stem.contains("scale-150") {
+        score = 105;
+    } else if lower_stem.contains("scale-125") {
+        score = 95;
+    } else if lower_stem.contains("scale-100") {
+        score = 90;
+    } else if lower_stem.contains("scale-400") {
+        score = 80;
+    } else if lower_stem.contains("targetsize-32") {
+        score = 70;
+    } else if lower_stem.contains("targetsize-24") {
+        score = 60;
+    } else if lower_stem.contains("targetsize-16") {
+        score = 40;
+    }
+
+    Some(score)
+}
+
+fn join_relative_segments(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.replace('\\', "/").split('/') {
+        let s = seg.trim();
+        if !s.is_empty() && s != "." && s != ".." {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Resolves an Appx manifest logo reference (including MRT scale/targetsize variants)
+/// to a real image file on disk. Never returns a directory.
+pub fn resolve_appx_logo_file(install_dir: &Path, logo_paths: &[String]) -> Option<PathBuf> {
+    if !install_dir.is_dir() {
+        return None;
+    }
+
+    for rel in logo_paths {
+        let exact = join_relative_segments(install_dir, rel);
+        if exact.is_file() {
+            return Some(exact);
+        }
+
+        let Some(parent) = exact.parent() else {
+            continue;
+        };
+        let Some(stem) = exact.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(ext) = exact.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+
+        let stem_lower = stem.to_ascii_lowercase();
+        let stem_dot = format!("{stem_lower}.");
+        let ext_lower = ext.to_ascii_lowercase();
+
+        let Ok(entries) = fs::read_dir(parent) else {
+            continue;
+        };
+
+        let mut best: Option<(u32, u64, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let file_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if file_ext != ext_lower {
+                continue;
+            }
+            let file_stem_lower = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if file_stem_lower != stem_lower && !file_stem_lower.starts_with(&stem_dot) {
+                continue;
+            }
+            let Some(score) = score_mrt_asset_name(&file_stem_lower) else {
+                continue;
+            };
+            let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+            if size == 0 {
+                continue;
+            }
+            let is_better = match &best {
+                None => true,
+                Some((best_score, best_size, _)) => {
+                    score > *best_score || (score == *best_score && size > *best_size)
+                }
+            };
+            if is_better {
+                best = Some((score, size, path));
+            }
+        }
+
+        if let Some((_, _, path)) = best {
+            return Some(path);
+        }
+    }
+
+    None
+}
+
+/// Returns true if the Windows installation path resides under `Windows\SystemApps`
+/// or another core `C:\Windows\*` OS directory.
+pub fn is_windows_system_install_dir(install_location: &str) -> bool {
+    let lower = install_location.trim().replace('\\', "/").to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains(":/windows/systemapps") || lower.contains("/windows/systemapps/") {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    bytes.len() >= 11
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && lower[2..].starts_with("/windows/")
+}
+
+/// Determines whether an Appx/Store package should be classified as a system component.
+pub fn is_system_appx(
+    rec: &AppxRecord,
+    manifest: Option<&AppxManifestMeta>,
+    resolved_display_name: Option<&str>,
+) -> bool {
+    if rec.is_framework
+        || rec.non_removable
+        || rec.is_resource_package
+        || rec.signature_kind.eq_ignore_ascii_case("System")
+        || is_windows_system_install_dir(&rec.install_location)
+        || is_guid_like(&rec.name)
+    {
+        return true;
+    }
+    if let Some(name) = resolved_display_name {
+        if is_guid_like(name) {
+            return true;
+        }
+    } else {
+        return true;
+    }
+    manifest.map(|m| m.app_list_entry_none).unwrap_or(false)
+}
+
+const EXCLUDED_EXE_CONTAINS: &[&str] = &[
+    "uninstall",
+    "updater",
+    "crash",
+    "reporter",
+    "helper",
+    "elevat",
+    "vc_redist",
+    "createdump",
+    "jabswitch",
+    "kinit",
+    "klist",
+    "ktab",
+    "rmiregistry",
+    "keytool",
+    "jcmd",
+    "jdb",
+];
+
+fn is_excluded_exe_name(lower_name: &str) -> bool {
+    if lower_name.starts_with("unins") || lower_name.starts_with("setup") {
+        return true;
+    }
+    if lower_name.ends_with("update.exe")
+        || lower_name.ends_with("setup.exe")
+        || lower_name.ends_with("service.exe")
+    {
+        return true;
+    }
+    EXCLUDED_EXE_CONTAINS.iter().any(|needle| lower_name.contains(needle))
+}
+
+fn app_name_tokens(app_name: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "for", "app", "x64", "x86", "64", "32", "bit", "lts", "sdk", "jre", "jdk",
+        "windows", "edition", "desktop", "client", "version",
+    ];
+    app_name
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() >= 2 && !STOP.contains(&s.as_str()))
+        .collect()
+}
+
+fn is_java_app_name(app_name: &str) -> bool {
+    let lower = app_name.to_ascii_lowercase();
+    ["temurin", "adoptium", "jdk", "jre", "java", "corretto", "zulu", "openjdk"]
+        .iter()
+        .any(|k| lower.contains(k))
+}
+
+fn collect_exe_search_dirs(dir: &Path) -> Vec<(PathBuf, bool)> {
+    let mut dirs: Vec<(PathBuf, bool)> = vec![(dir.to_path_buf(), true)];
+    let Ok(entries) = fs::read_dir(dir) else {
+        return dirs;
+    };
+    let mut priority_subdirs = Vec::new();
+    let mut other_subdirs = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_priority = matches!(
+            name.as_str(),
+            "bin" | "application" | "app" | "current" | "program" | "client" | "launcher"
+        ) || name.starts_with("app-");
+
+        if is_priority {
+            priority_subdirs.push((path.clone(), false));
+        } else {
+            other_subdirs.push((path.clone(), false));
+        }
+
+        if matches!(name.as_str(), "jre" | "jdk") {
+            let nested_bin = path.join("bin");
+            if nested_bin.is_dir() {
+                priority_subdirs.push((nested_bin, false));
+            }
+        }
+    }
+
+    dirs.extend(priority_subdirs);
+    dirs.extend(other_subdirs);
+    dirs.truncate(33);
+    dirs
+}
+
+/// Searches `dir` (root + prioritized depth-1 subdirs including `bin/`, `Application/`,
+/// `jre/bin/`, `jdk/bin/`) for the best primary executable file. Never returns a directory.
+pub fn find_primary_exe_in_dir(dir: &Path, app_name: &str) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+
+    let tokens = app_name_tokens(app_name);
+    let compact_name: String = app_name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let java_app = is_java_app_name(app_name);
+
+    let mut best: Option<(u32, u64, PathBuf)> = None;
+
+    for (search_dir, is_root) in collect_exe_search_dirs(dir) {
+        let Ok(entries) = fs::read_dir(&search_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if ext.as_deref() != Some("exe") {
+                continue;
+            }
+            let file_name_lower = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if is_generic_windows_host(&file_name_lower) || is_excluded_exe_name(&file_name_lower) {
+                continue;
+            }
+
+            let stem_lower = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let compact_stem: String = stem_lower
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect();
+
+            let mut score = if is_root { 60u32 } else { 0u32 };
+            if !compact_name.is_empty() && compact_stem == compact_name {
+                score += 1000;
+            } else if !compact_name.is_empty()
+                && compact_stem.len() >= 3
+                && compact_name.contains(&compact_stem)
+            {
+                score += 800;
+            }
+            for tok in &tokens {
+                if stem_lower == *tok {
+                    score += 1000;
+                } else if stem_lower.starts_with(tok) {
+                    score += 400;
+                } else if stem_lower.contains(tok) {
+                    score += 200;
+                }
+            }
+            if java_app {
+                if file_name_lower == "javaw.exe" {
+                    score += 900;
+                } else if file_name_lower == "java.exe" {
+                    score += 700;
+                }
+            }
+
+            let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+            let is_better = match &best {
+                None => true,
+                Some((best_score, best_size, _)) => {
+                    score > *best_score || (score == *best_score && size > *best_size)
+                }
+            };
+            if is_better {
+                best = Some((score, size, path));
+            }
+        }
+    }
+
+    best.map(|(_, _, path)| path)
+}
+
+/// Searches `dir` and common asset subfolders (`resources`, `assets`, `icons`) for a `.ico` file.
+pub fn find_ico_in_dir(dir: &Path, app_name: &str) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+
+    let mut search_dirs = vec![dir.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if matches!(name.as_str(), "resources" | "assets" | "icons" | "icon") {
+                search_dirs.push(p);
+            }
+        }
+    }
+
+    let tokens = app_name_tokens(app_name);
+    let mut best: Option<(u32, u64, PathBuf)> = None;
+
+    for sd in search_dirs {
+        let Ok(entries) = fs::read_dir(sd) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if ext.as_deref() != Some("ico") {
+                continue;
+            }
+            let stem_lower = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if stem_lower.starts_with("unins") {
+                continue;
+            }
+            let mut score = 10u32;
+            for tok in &tokens {
+                if stem_lower == *tok {
+                    score += 100;
+                } else if stem_lower.contains(tok) {
+                    score += 40;
+                }
+            }
+            let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+            let is_better = match &best {
+                None => true,
+                Some((bs, bz, _)) => score > *bs || (score == *bs && size > *bz),
+            };
+            if is_better {
+                best = Some((score, size, path));
+            }
+        }
+    }
+
+    best.map(|(_, _, path)| path)
+}
+
+/// Looks for a fallback uninstaller executable in `dir`, `dir/Uninstall`, or `dir/Installer`.
+pub fn find_fallback_uninstaller_in_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+
+    let mut search_dirs = vec![dir.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if matches!(name.as_str(), "uninstall" | "installer") {
+                    search_dirs.push(p);
+                }
+            }
+        }
+    }
+
+    for sd in search_dirs {
+        let Ok(entries) = fs::read_dir(sd) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if ext.as_deref() != Some("exe") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name.starts_with("unins") || name.contains("uninstall") {
+                return Some(path);
+            }
+        }
+    }
+
+    None
 }
 
 fn split_windows_args(input: &str) -> Vec<String> {
@@ -599,7 +1421,7 @@ mod tests {
             r"C:\Users\HANSON\AppData\Local\LocModel"
         );
         assert_eq!(
-            expand_env_vars_with(r"%localappdata%\Programs\App", |k| {
+            expand_all_env_vars_with(r"%localappdata%\Programs\App", |k| {
                 if k.eq_ignore_ascii_case("LOCALAPPDATA") {
                     Some(r"C:\Users\Alice\AppData\Local".to_string())
                 } else {
@@ -741,5 +1563,197 @@ Exec=/opt/wrong-action/bin
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0].name, "code");
         assert_eq!(snaps[0].notes, "classic");
+    }
+
+    #[test]
+    fn detects_guids_and_cleans_x509_publishers() {
+        assert!(is_guid_like("1527c705-839a-4832-9118-54d4Bd6a0c89"));
+        assert!(is_guid_like("{44E83376-CE68-45EB-9B3C-1234567890AB}"));
+        assert!(!is_guid_like("Google Chrome"));
+        assert!(!is_guid_like("1527c705-839a-4832-9118-54d4bd6a0c8g"));
+
+        assert_eq!(
+            clean_x509_publisher("CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, C=US"),
+            "Microsoft Corporation"
+        );
+        assert_eq!(
+            clean_x509_publisher("CN=1527c705-839a-4832-9118-54d4bd6a0c89, O=Contoso Ltd, C=US"),
+            "Contoso Ltd"
+        );
+        assert_eq!(
+            clean_x509_publisher(r#"CN="Acme, Inc.", O=Acme"#),
+            "Acme, Inc."
+        );
+        assert_eq!(clean_x509_publisher("Spotify AB"), "Spotify AB");
+    }
+
+    #[test]
+    fn parses_appx_manifest_and_resolves_mrt_logo() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Properties>
+    <DisplayName>ms-resource:AppDisplayName</DisplayName>
+    <PublisherDisplayName>Microsoft Corporation</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Applications>
+    <Application Id="App">
+      <uap:VisualElements
+        DisplayName="Windows Terminal"
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        Square150x150Logo="Assets\Square150x150Logo.png" />
+    </Application>
+  </Applications>
+</Package>"#;
+        let meta = parse_appx_manifest_xml(xml);
+        assert_eq!(meta.display_name.as_deref(), Some("Windows Terminal"));
+        assert_eq!(
+            meta.publisher_display_name.as_deref(),
+            Some("Microsoft Corporation")
+        );
+        assert!(!meta.app_list_entry_none);
+        assert_eq!(meta.logo_paths[0], r"Assets\Square44x44Logo.png");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let assets = dir.path().join("Assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("Square44x44Logo.contrast-white.png"), vec![1u8; 500]).unwrap();
+        fs::write(assets.join("Square44x44Logo.scale-100.png"), vec![1u8; 100]).unwrap();
+        fs::write(assets.join("Square44x44Logo.scale-200.png"), vec![1u8; 200]).unwrap();
+        let unplated = assets.join("Square44x44Logo.targetsize-48_altform-unplated.png");
+        fs::write(&unplated, vec![1u8; 150]).unwrap();
+
+        let resolved = resolve_appx_logo_file(dir.path(), &meta.logo_paths).unwrap();
+        assert_eq!(resolved, unplated);
+    }
+
+    #[test]
+    fn classifies_system_appx_packages() {
+        let base_rec = |name: &str, loc: &str, sig: &str, fw: bool, nr: bool, res: bool| {
+            AppxRecord {
+                name: name.to_string(),
+                package_full_name: format!("{name}_1.0.0.0_x64__abc"),
+                package_family_name: format!("{name}_abc"),
+                publisher_id: "abc".to_string(),
+                publisher: "CN=Test".to_string(),
+                version: "1.0.0.0".to_string(),
+                install_location: loc.to_string(),
+                is_framework: fw,
+                non_removable: nr,
+                signature_kind: sig.to_string(),
+                is_resource_package: res,
+                start_app_name: String::new(),
+            }
+        };
+
+        assert!(is_system_appx(
+            &base_rec(
+                "1527c705-839a-4832-9118-54d4Bd6a0c89",
+                r"C:\Windows\SystemApps\FilePicker",
+                "System",
+                false,
+                true,
+                false
+            ),
+            None,
+            Some("1527c705-839a-4832-9118-54d4Bd6a0c89")
+        ));
+        assert!(is_system_appx(
+            &base_rec("Microsoft.UI.Xaml.2.8", r"C:\Program Files\WindowsApps\UI", "Store", true, false, false),
+            None,
+            Some("UI Xaml")
+        ));
+        assert!(is_system_appx(
+            &base_rec("Some.Pkg", r"C:\Program Files\WindowsApps\Some.Pkg", "Store", false, false, false),
+            None,
+            None
+        ));
+        assert!(is_system_appx(
+            &base_rec("Hidden.Pkg", r"C:\Program Files\WindowsApps\Hidden.Pkg", "Store", false, false, false),
+            Some(&AppxManifestMeta {
+                app_list_entry_none: true,
+                ..Default::default()
+            }),
+            Some("Hidden App")
+        ));
+        assert!(is_windows_system_install_dir(r"C:\Windows\SystemApps\Microsoft.LockApp"));
+        assert!(!is_windows_system_install_dir(r"C:\Program Files\WindowsApps\Spotify"));
+
+        assert!(!is_system_appx(
+            &base_rec("SpotifyAB.SpotifyMusic", r"C:\Program Files\WindowsApps\Spotify", "Store", false, false, false),
+            None,
+            Some("Spotify")
+        ));
+    }
+
+    #[test]
+    fn finds_primary_exe_and_parses_windows_uninstall_variants() {
+        // Eclipse Temurin layout: bin/javaw.exe + helper CLI tools
+        let temurin = tempfile::TempDir::new().unwrap();
+        let bin = temurin.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("keytool.exe"), vec![0u8; 4096]).unwrap();
+        fs::write(bin.join("java.exe"), vec![0u8; 2048]).unwrap();
+        let javaw = bin.join("javaw.exe");
+        fs::write(&javaw, vec![0u8; 2048]).unwrap();
+        assert_eq!(
+            find_primary_exe_in_dir(temurin.path(), "Eclipse Temurin JDK 21 (x64)").unwrap(),
+            javaw
+        );
+
+        // Google Chrome layout: excludes uninstaller/updater
+        let chrome_dir = tempfile::TempDir::new().unwrap();
+        fs::write(chrome_dir.path().join("unins000.exe"), vec![0u8; 5000]).unwrap();
+        let chrome = chrome_dir.path().join("chrome.exe");
+        fs::write(&chrome, vec![0u8; 1024]).unwrap();
+        assert_eq!(
+            find_primary_exe_in_dir(chrome_dir.path(), "Google Chrome").unwrap(),
+            chrome
+        );
+
+        // Mirror Program Files swap
+        assert_eq!(
+            mirror_program_files_path(r"C:\Program Files (x86)\Google\Chrome\chrome.exe").as_deref(),
+            Some(r"C:\Program Files\Google\Chrome\chrome.exe")
+        );
+        assert_eq!(
+            mirror_program_files_path(r"C:\Program Files\Acme\app.exe").as_deref(),
+            Some(r"C:\Program Files (x86)\Acme\app.exe")
+        );
+
+        // Dynamic multi-occurrence env expansion
+        assert_eq!(
+            expand_all_env_vars_with(r"%CUSTOM%\a\%CUSTOM%\b", |k| {
+                if k == "CUSTOM" {
+                    Some("X".to_string())
+                } else {
+                    None
+                }
+            }),
+            r"X\a\X\b"
+        );
+
+        // Quoted command with args inside quotes + .bat/.cmd unquoted
+        let (p_quoted, a_quoted) =
+            parse_uninstall_command(r#""C:\Program Files\Acme\unins.exe /S""#).unwrap();
+        assert_eq!(p_quoted, r"C:\Program Files\Acme\unins.exe");
+        assert_eq!(a_quoted, vec!["/S"]);
+
+        let (p_bat, a_bat) =
+            parse_uninstall_command(r"C:\My Tools\Acme App\uninstall.bat /quiet").unwrap();
+        assert_eq!(p_bat, r"C:\My Tools\Acme App\uninstall.bat");
+        assert_eq!(a_bat, vec!["/quiet"]);
+
+        // Relative uninstaller resolution against install_location
+        let rel_dir = tempfile::TempDir::new().unwrap();
+        let uninst = rel_dir.path().join("Uninstall");
+        fs::create_dir_all(&uninst).unwrap();
+        let uninst_exe = uninst.join("remove.exe");
+        fs::write(&uninst_exe, b"exe").unwrap();
+        let resolved = resolve_windows_uninstaller_path(
+            r"Uninstall\remove.exe",
+            Some(&rel_dir.path().to_string_lossy()),
+        );
+        assert_eq!(PathBuf::from(resolved), uninst_exe);
     }
 }

@@ -40,6 +40,14 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoCheckUpdates: true,
 };
 
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
 export function App() {
   const { locale, t } = useI18n();
   const tRef = useRef(t);
@@ -51,7 +59,8 @@ export function App() {
   const [section, setSection] = useState<NavSection>('apps');
   const [apps, setApps] = useState<InstalledApp[]>([]);
   const [icons, setIcons] = useState<Record<string, string>>({});
-  const requestedIconsRef = useRef<Set<string>>(new Set());
+  const fetchedIconsRef = useRef<Set<string>>(new Set());
+  const inFlightIconsRef = useRef<Set<string>>(new Set());
 
   const [logs, setLogs] = useState<OperationLogEntry[]>([]);
   const [backups, setBackups] = useState<BackupRecord[]>([]);
@@ -72,7 +81,10 @@ export function App() {
   const [tableStatus, setTableStatus] = useState('');
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [batchMode, setBatchMode] = useState(false);
   const [activeAppId, setActiveAppId] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [removingIds, setRemovingIds] = useState<Set<string>>(new Set());
 
   const [uninstallTargets, setUninstallTargets] = useState<InstalledApp[] | null>(null);
   const [leftoverApp, setLeftoverApp] = useState<InstalledApp | null>(null);
@@ -109,8 +121,9 @@ export function App() {
         setApps(appList);
         setLogs(logList);
         setBackups(backupList);
+        // Never blindly select unsorted appList[0] (which may be a GUID system package).
         setActiveAppId((prev) =>
-          prev && appList.some((a) => a.id === prev) ? prev : appList[0]?.id ?? null,
+          prev && appList.some((a) => a.id === prev) ? prev : null,
         );
         if (notify) {
           pushToast(
@@ -206,86 +219,6 @@ export function App() {
     };
   }, [loadAll, handleCheckUpdates]);
 
-  // Lazy batched native icon extraction so the app list renders instantaneously.
-  useEffect(() => {
-    const missing = apps.filter((app) => !requestedIconsRef.current.has(app.id));
-    if (missing.length === 0) {
-      return;
-    }
-    for (const app of missing) {
-      requestedIconsRef.current.add(app.id);
-    }
-
-    let cancelled = false;
-    const loadBatches = async () => {
-      for (let i = 0; i < missing.length; i += ICON_BATCH_SIZE) {
-        if (cancelled) {
-          return;
-        }
-        const slice = missing.slice(i, i + ICON_BATCH_SIZE).map((app) => ({
-          id: app.id,
-          iconSource: app.iconSource ?? null,
-          installLocation: app.installLocation ?? null,
-          uninstallCommand: app.uninstallCommand ?? null,
-        }));
-        try {
-          const batchIcons = await bridge.getAppIcons(slice);
-          if (!cancelled && Object.keys(batchIcons).length > 0) {
-            setIcons((prev) => ({ ...prev, ...batchIcons }));
-          }
-        } catch {
-          // Graceful fallback to monogram glyphs on extraction errors.
-        }
-      }
-    };
-
-    void loadBatches();
-    return () => {
-      cancelled = true;
-    };
-  }, [apps]);
-
-  // Keyboard shortcut: `/` focuses the search box when no modal or input is focused
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey) {
-        return;
-      }
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (document.querySelector('dialog[open]')) {
-        return;
-      }
-      if (section === 'apps' || section === 'broken') {
-        event.preventDefault();
-        searchRef.current?.focus();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [section]);
-
-  // Keep document title updated with current view and locale
-  useEffect(() => {
-    const viewLabel =
-      section === 'broken'
-        ? t.header.brokenTitle
-        : section === 'logs'
-          ? t.header.logsTitle
-          : section === 'settings'
-            ? t.header.settingsTitle
-            : t.header.appsTitle;
-    document.title = `${viewLabel} | ${t.appName}`;
-  }, [section, t]);
-
   const brokenCount = useMemo(
     () => apps.filter((a) => a.isBroken).length,
     [apps],
@@ -343,10 +276,149 @@ export function App() {
     return sortApps(filtered, sortField, sortDirection, locale);
   }, [apps, section, sourceFilter, quickFilter, query, sortField, sortDirection, locale]);
 
-  const activeApp = useMemo(
+  // Prioritize visibleApps (largest/top items first) and track in-flight separately from completed
+  // so StrictMode remounts or mid-flight filter changes never strand apps without icons.
+  useEffect(() => {
+    const seenOrder = new Set<string>();
+    const ordered: InstalledApp[] = [];
+    for (const app of visibleApps) {
+      if (seenOrder.add(app.id)) {
+        ordered.push(app);
+      }
+    }
+    for (const app of apps) {
+      if (seenOrder.add(app.id)) {
+        ordered.push(app);
+      }
+    }
+
+    const missing = ordered.filter(
+      (app) => !fetchedIconsRef.current.has(app.id) && !inFlightIconsRef.current.has(app.id),
+    );
+    if (missing.length === 0) {
+      return;
+    }
+
+    let cancelled = false;
+    const currentRunIds: string[] = [];
+
+    const loadBatches = async () => {
+      for (let i = 0; i < missing.length; i += ICON_BATCH_SIZE) {
+        if (cancelled) {
+          return;
+        }
+        const batchApps = missing.slice(i, i + ICON_BATCH_SIZE);
+        const batchIds = batchApps.map((a) => a.id);
+        for (const id of batchIds) {
+          inFlightIconsRef.current.add(id);
+          currentRunIds.push(id);
+        }
+
+        const slice = batchApps.map((app) => ({
+          id: app.id,
+          name: app.name,
+          source: app.source,
+          iconSource: app.iconSource ?? null,
+          installLocation: app.installLocation ?? null,
+          uninstallCommand: app.uninstallCommand ?? null,
+        }));
+
+        try {
+          const batchIcons = await bridge.getAppIcons(slice);
+          if (!cancelled) {
+            for (const id of batchIds) {
+              fetchedIconsRef.current.add(id);
+            }
+            if (Object.keys(batchIcons).length > 0) {
+              setIcons((prev) => ({ ...prev, ...batchIcons }));
+            }
+          }
+        } catch {
+          // Allow retry on transient failures by not adding to fetchedIconsRef.
+        } finally {
+          for (const id of batchIds) {
+            inFlightIconsRef.current.delete(id);
+          }
+        }
+      }
+    };
+
+    void loadBatches();
+    return () => {
+      cancelled = true;
+      for (const id of currentRunIds) {
+        inFlightIconsRef.current.delete(id);
+      }
+    };
+  }, [apps, visibleApps]);
+
+  const effectiveActiveApp = useMemo(
     () => visibleApps.find((a) => a.id === activeAppId) ?? visibleApps[0] ?? null,
     [visibleApps, activeAppId],
   );
+
+  // Keyboard shortcuts: `/` focuses search, `Escape` closes inspector, arrows navigate rows
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      const modalOpen = Boolean(document.querySelector('dialog[open]'));
+
+      if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        if (!inEditable && !modalOpen && (section === 'apps' || section === 'broken')) {
+          event.preventDefault();
+          searchRef.current?.focus();
+        }
+        return;
+      }
+
+      if (event.key === 'Escape' && !modalOpen && inspectorOpen) {
+        setInspectorOpen(false);
+        setActiveAppId(null);
+        return;
+      }
+
+      if (
+        (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
+        !inEditable &&
+        !modalOpen &&
+        (section === 'apps' || section === 'broken') &&
+        visibleApps.length > 0
+      ) {
+        event.preventDefault();
+        const currIdx = visibleApps.findIndex((a) => a.id === activeAppId);
+        const nextIdx =
+          event.key === 'ArrowDown'
+            ? currIdx < 0
+              ? 0
+              : Math.min(currIdx + 1, visibleApps.length - 1)
+            : currIdx <= 0
+              ? 0
+              : currIdx - 1;
+        setActiveAppId(visibleApps[nextIdx].id);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [section, inspectorOpen, visibleApps, activeAppId]);
+
+  // Keep document title updated with current view and locale
+  useEffect(() => {
+    const viewLabel =
+      section === 'broken'
+        ? t.header.brokenTitle
+        : section === 'logs'
+          ? t.header.logsTitle
+          : section === 'settings'
+            ? t.header.settingsTitle
+            : t.header.appsTitle;
+    document.title = `${viewLabel} | ${t.appName}`;
+  }, [section, t]);
 
   const selectedApps = useMemo(
     () => apps.filter((a) => selectedIds.has(a.id)),
@@ -355,6 +427,50 @@ export function App() {
   const selectedBytes = useMemo(
     () => selectedApps.reduce((sum, a) => sum + a.sizeBytes, 0),
     [selectedApps],
+  );
+
+  const animateRemoveAndReload = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) {
+        return;
+      }
+      const idSet = new Set(ids);
+      setRemovingIds((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) {
+          next.add(id);
+        }
+        return next;
+      });
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) {
+          next.delete(id);
+        }
+        return next;
+      });
+
+      const delayMs = prefersReducedMotion() ? 0 : 250;
+      window.setTimeout(() => {
+        setApps((prev) => prev.filter((a) => !idSet.has(a.id)));
+        setRemovingIds((prev) => {
+          const next = new Set(prev);
+          for (const id of ids) {
+            next.delete(id);
+          }
+          return next;
+        });
+        setActiveAppId((prev) => {
+          if (prev && idSet.has(prev)) {
+            setInspectorOpen(false);
+            return null;
+          }
+          return prev;
+        });
+        void loadAll(settings.showSystemApps, false);
+      }, delayMs);
+    },
+    [loadAll, settings.showSystemApps],
   );
 
   const handleSort = (field: SortField) => {
@@ -460,12 +576,17 @@ export function App() {
         settings.autoBackup,
         settings.dryRunMode,
       );
-      setSelectedIds(new Set());
+      setBatchMode(false);
       pushToast(
         interpolate(tRef.current.toast.brokenCleaned, { count: res.cleanedCount }),
         res.dryRun ? 'warning' : 'success',
       );
-      await loadAll(settings.showSystemApps, false);
+      if (res.dryRun) {
+        setSelectedIds(new Set());
+        await loadAll(settings.showSystemApps, false);
+      } else {
+        animateRemoveAndReload(targets.map((a) => a.id));
+      }
     } catch (err) {
       pushToast(
         interpolate(tRef.current.toast.actionError, {
@@ -523,15 +644,19 @@ export function App() {
     pushToast(tRef.current.toast.backupDeleted, 'info');
   };
 
-  const showInspector = section === 'apps' || section === 'broken';
+  const showListStage = section === 'apps' || section === 'broken';
 
   return (
-    <div className={`app-shell${showInspector ? ' with-inspector' : ''}`}>
+    <div className="app-shell">
       <Sidebar
         activeSection={section}
         onSelectSection={(next) => {
           setSection(next);
           setSelectedIds(new Set());
+          setBatchMode(false);
+          if (next === 'logs' || next === 'settings') {
+            setInspectorOpen(false);
+          }
         }}
         totalApps={apps.length}
         brokenCount={brokenCount}
@@ -541,6 +666,13 @@ export function App() {
         activeSource={sourceFilter}
         onSelectSource={setSourceFilter}
         availableSources={availableSources}
+        showSystemApps={settings.showSystemApps}
+        onToggleShowSystemApps={() =>
+          void handleUpdateSettings({
+            ...settings,
+            showSystemApps: !settings.showSystemApps,
+          })
+        }
         isPreview={isPreview}
         updateInfo={updateInfo}
         onOpenUpdateModal={() => setUpdateModalOpen(true)}
@@ -569,86 +701,103 @@ export function App() {
           selectedBytes={selectedBytes}
           onBatchUninstall={() => setUninstallTargets(selectedApps)}
           onBatchRemoveBroken={() => void handleBatchRemoveBroken()}
-          onClearSelection={() => setSelectedIds(new Set())}
+          onClearSelection={() => {
+            setSelectedIds(new Set());
+            setBatchMode(false);
+          }}
         />
 
-        <div
-          className={`workspace-content scroller${showInspector ? ' table-mode' : ''}`}
-        >
-          {showInspector && (
-            <AppTable
-              apps={visibleApps}
-              icons={icons}
-              selectedIds={selectedIds}
-              activeAppId={activeApp?.id ?? null}
-              sortField={sortField}
-              sortDirection={sortDirection}
-              onSort={handleSort}
-              onToggleSelect={handleToggleSelect}
-              onToggleSelectAll={handleToggleSelectAll}
-              onActivateRow={(app) => setActiveAppId(app.id)}
+        <div className="workspace-stage">
+          <div
+            className={`workspace-content scroller${showListStage ? ' list-mode' : ''}`}
+          >
+            {showListStage && (
+              <AppTable
+                apps={visibleApps}
+                icons={icons}
+                selectedIds={selectedIds}
+                activeAppId={inspectorOpen ? (effectiveActiveApp?.id ?? null) : activeAppId}
+                removingIds={removingIds}
+                batchMode={batchMode}
+                sortField={sortField}
+                sortDirection={sortDirection}
+                onSort={handleSort}
+                onToggleBatchMode={() => {
+                  setBatchMode((prev) => {
+                    if (prev) {
+                      setSelectedIds(new Set());
+                    }
+                    return !prev;
+                  });
+                }}
+                onToggleSelect={handleToggleSelect}
+                onToggleSelectAll={handleToggleSelectAll}
+                onActivateRow={(app) => {
+                  setActiveAppId(app.id);
+                  setInspectorOpen(true);
+                }}
+                statusMessage={tableStatus}
+                isBrokenView={section === 'broken'}
+              />
+            )}
+
+            {section === 'logs' && (
+              <BackupsLogsView
+                logs={logs}
+                backups={backups}
+                onClearLogs={handleClearLogs}
+                onRestoreBackup={handleRestoreBackup}
+                onDeleteBackup={handleDeleteBackup}
+                onExportLogs={handleExportLogs}
+              />
+            )}
+
+            {section === 'settings' && (
+              <SettingsView
+                settings={settings}
+                onUpdateSettings={(next) => void handleUpdateSettings(next)}
+                themeMode={themeMode}
+                systemScheme={systemScheme}
+                onThemeChange={setTheme}
+                systemInfo={systemInfo}
+                updateInfo={updateInfo}
+                checkingUpdates={checkingUpdates}
+                updateMessage={updateMessage}
+                onCheckUpdates={() => void handleCheckUpdates(false)}
+                onOpenUpdateModal={() => setUpdateModalOpen(true)}
+              />
+            )}
+          </div>
+
+          {showListStage && (
+            <AppInspector
+              open={inspectorOpen}
+              app={effectiveActiveApp}
+              iconUrl={effectiveActiveApp ? icons[effectiveActiveApp.id] : undefined}
+              onClose={() => {
+                setInspectorOpen(false);
+                setActiveAppId(null);
+              }}
               onUninstall={(app) => setUninstallTargets([app])}
               onScanLeftovers={(app) => setLeftoverApp(app)}
               onForceRemove={(app) => setForceRemoveApp(app)}
-              statusMessage={tableStatus}
-              isBrokenView={section === 'broken'}
-            />
-          )}
-
-          {section === 'logs' && (
-            <BackupsLogsView
-              logs={logs}
-              backups={backups}
-              onClearLogs={handleClearLogs}
-              onRestoreBackup={handleRestoreBackup}
-              onDeleteBackup={handleDeleteBackup}
-              onExportLogs={handleExportLogs}
-            />
-          )}
-
-          {section === 'settings' && (
-            <SettingsView
-              settings={settings}
-              onUpdateSettings={(next) => void handleUpdateSettings(next)}
-              themeMode={themeMode}
-              systemScheme={systemScheme}
-              onThemeChange={setTheme}
-              systemInfo={systemInfo}
-              updateInfo={updateInfo}
-              checkingUpdates={checkingUpdates}
-              updateMessage={updateMessage}
-              onCheckUpdates={() => void handleCheckUpdates(false)}
-              onOpenUpdateModal={() => setUpdateModalOpen(true)}
+              onOpenFolder={(path) => void handleOpenFolder(path)}
             />
           )}
         </div>
       </main>
 
-      {showInspector && (
-        <AppInspector
-          app={activeApp}
-          iconUrl={activeApp ? icons[activeApp.id] : undefined}
-          onUninstall={(app) => setUninstallTargets([app])}
-          onScanLeftovers={(app) => setLeftoverApp(app)}
-          onForceRemove={(app) => setForceRemoveApp(app)}
-          onOpenFolder={(path) => void handleOpenFolder(path)}
-        />
-      )}
-
       <UninstallModal
         apps={uninstallTargets}
         settings={settings}
         onClose={() => setUninstallTargets(null)}
+        onSwitchToForceRemove={(app) => {
+          setUninstallTargets(null);
+          setForceRemoveApp(app);
+        }}
         onCompleted={(removedIds, lastApp, openLeftovers) => {
           if (removedIds.length > 0) {
-            setSelectedIds((prev) => {
-              const next = new Set(prev);
-              for (const id of removedIds) {
-                next.delete(id);
-              }
-              return next;
-            });
-            void loadAll(settings.showSystemApps, false);
+            animateRemoveAndReload(removedIds);
           } else {
             void Promise.all([
               bridge.listOperationLogs(),
@@ -685,12 +834,7 @@ export function App() {
         settings={settings}
         onClose={() => setForceRemoveApp(null)}
         onRemoved={(removedId) => {
-          setSelectedIds((prev) => {
-            const next = new Set(prev);
-            next.delete(removedId);
-            return next;
-          });
-          void loadAll(settings.showSystemApps, false);
+          animateRemoveAndReload([removedId]);
         }}
       />
 

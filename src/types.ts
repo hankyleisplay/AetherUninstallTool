@@ -34,6 +34,8 @@ export interface InstalledApp {
 
 export interface IconRequest {
   id: string;
+  name?: string | null;
+  source?: AppSource | null;
   iconSource?: string | null;
   installLocation?: string | null;
   uninstallCommand?: string | null;

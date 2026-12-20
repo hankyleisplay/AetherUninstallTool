@@ -18,21 +18,8 @@ function ToastCard({
   onDismiss: (id: string) => void;
 }) {
   const { t } = useI18n();
-  const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const el = ref.current;
-    if (!el) {
-      return;
-    }
-    el.setAttribute('popover', 'manual');
-    if (typeof el.showPopover === 'function') {
-      try {
-        el.showPopover();
-      } catch {
-        // Fallback when already open or unsupported in jsdom.
-      }
-    }
     const doc = document as Document & {
       ariaNotify?: (message: string, options?: { priority?: string }) => void;
     };
@@ -55,11 +42,7 @@ function ToastCard({
     );
 
   return (
-    <div
-      ref={ref}
-      id={`toast-${toast.id}`}
-      className={`toast-card tone-${toast.tone}`}
-    >
+    <div id={`toast-${toast.id}`} className={`toast-card tone-${toast.tone}`}>
       {icon}
       <span className="toast-text">{toast.text}</span>
       <button
@@ -84,6 +67,33 @@ export function ToastRegion({
   announcement: string;
 }) {
   const { t } = useI18n();
+  const regionRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = regionRef.current;
+    if (!el) {
+      return;
+    }
+    if (toasts.length > 0) {
+      if (typeof el.showPopover === 'function') {
+        try {
+          if (!el.matches(':popover-open')) {
+            el.showPopover();
+          }
+        } catch {
+          // Ignore when unsupported (e.g. jsdom).
+        }
+      }
+    } else if (typeof el.hidePopover === 'function') {
+      try {
+        if (el.matches(':popover-open')) {
+          el.hidePopover();
+        }
+      } catch {
+        // Ignore when unsupported.
+      }
+    }
+  }, [toasts.length]);
 
   return (
     <>
@@ -91,9 +101,11 @@ export function ToastRegion({
         {announcement}
       </div>
       <div
+        ref={regionRef}
         role="region"
         aria-label={t.toast.regionLabel}
-        className="toast-region"
+        className={`toast-region${toasts.length > 0 ? ' has-toasts' : ''}`}
+        {...({ popover: 'manual' } as Record<string, string>)}
       >
         {toasts.map((toast) => (
           <ToastCard key={toast.id} toast={toast} onDismiss={onDismiss} />

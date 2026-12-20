@@ -124,7 +124,7 @@ export function Toolbar({
               <label htmlFor={searchId} className="visually-hidden">
                 {t.toolbar.searchLabel}
               </label>
-              <Search size={15} className="search-icon" aria-hidden="true" />
+              <Search size={17} className="search-icon" aria-hidden="true" />
               <input
                 ref={searchRef}
                 id={searchId}
@@ -134,7 +134,19 @@ export function Toolbar({
                 value={query}
                 onChange={(e) => onQueryChange(e.target.value)}
               />
-              {!query && (
+              {query ? (
+                <button
+                  type="button"
+                  className="search-clear-btn"
+                  aria-label={t.toolbar.clearSearch}
+                  onClick={() => {
+                    onQueryChange('');
+                    searchRef.current?.focus();
+                  }}
+                >
+                  <X size={15} aria-hidden="true" />
+                </button>
+              ) : (
                 <kbd className="search-kbd" aria-hidden="true">
                   /
                 </kbd>

@@ -92,11 +92,14 @@ export function getAppInitials(name: string): string {
 }
 
 const GLYPH_PALETTES = [
-  'glyph-slate',
-  'glyph-ocean',
+  'glyph-indigo',
+  'glyph-cobalt',
   'glyph-teal',
+  'glyph-emerald',
   'glyph-amber',
-  'glyph-steel',
+  'glyph-rose',
+  'glyph-violet',
+  'glyph-cyan',
 ] as const;
 
 export function getGlyphClass(name: string, broken: boolean): string {
@@ -108,6 +111,26 @@ export function getGlyphClass(name: string, broken: boolean): string {
     hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
   }
   return GLYPH_PALETTES[hash % GLYPH_PALETTES.length];
+}
+
+/** Formats the clean card-row subtitle: "Source · Version" without GUIDs. */
+export function formatAppSubtitle(sourceLabel: string, version: string): string {
+  const cleanVersion = version.trim();
+  if (!cleanVersion || cleanVersion === '0.0.0') {
+    return sourceLabel;
+  }
+  return `${sourceLabel} · ${cleanVersion}`;
+}
+
+/** Returns relative disk footprint width percentage (0 for 0 bytes, 3..100 otherwise). */
+export function calcRelativeSizePercent(sizeBytes: number, maxSizeBytes: number): number {
+  if (!Number.isFinite(sizeBytes) || !Number.isFinite(maxSizeBytes) || sizeBytes <= 0 || maxSizeBytes <= 0) {
+    return 0;
+  }
+  if (sizeBytes >= maxSizeBytes) {
+    return 100;
+  }
+  return Math.max(3, Math.min(100, Math.round((sizeBytes / maxSizeBytes) * 100)));
 }
 
 export function formatPlatformLabel(os: string): string {

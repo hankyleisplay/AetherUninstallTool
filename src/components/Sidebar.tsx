@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -21,6 +22,8 @@ interface SidebarProps {
   activeSource: AppSource | 'all';
   onSelectSource: (source: AppSource | 'all') => void;
   availableSources: Array<{ source: AppSource; count: number }>;
+  showSystemApps: boolean;
+  onToggleShowSystemApps: () => void;
   isPreview: boolean;
   updateInfo: UpdateInfo | null;
   onOpenUpdateModal: () => void;
@@ -37,11 +40,14 @@ export function Sidebar({
   activeSource,
   onSelectSource,
   availableSources,
+  showSystemApps,
+  onToggleShowSystemApps,
   isPreview,
   updateInfo,
   onOpenUpdateModal,
 }: SidebarProps) {
   const { t } = useI18n();
+  const sysToggleLabelId = useId();
 
   return (
     <aside className="sidebar" aria-label={t.appName}>
@@ -130,6 +136,22 @@ export function Sidebar({
           ))}
         </nav>
       )}
+
+      <div className="sidebar-toggle-row">
+        <span id={sysToggleLabelId} className="sidebar-toggle-label">
+          {t.nav.showSystemToggle}
+        </span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={showSystemApps}
+          aria-labelledby={sysToggleLabelId}
+          className="switch-btn"
+          onClick={onToggleShowSystemApps}
+        >
+          <span className="switch-thumb" aria-hidden="true" />
+        </button>
+      </div>
 
       <div className="sidebar-footer">
         {updateInfo?.hasUpdate && (

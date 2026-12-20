@@ -8,8 +8,9 @@ use crate::models::IconRequest;
 
 const MAX_PNG_BYTES: u64 = 512 * 1024;
 const MAX_SVG_BYTES: u64 = 256 * 1024;
+const MAX_ICO_BYTES: u64 = 256 * 1024;
 
-/// Encodes a local PNG or SVG file as a `data:` URL when within size limits.
+/// Encodes a local PNG, SVG, or ICO file as a `data:` URL when within size limits.
 pub fn encode_image_file_as_data_url(path: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
@@ -21,6 +22,7 @@ pub fn encode_image_file_as_data_url(path: &Path) -> Option<String> {
     let (mime, max_bytes) = match ext.as_str() {
         "png" => ("image/png", MAX_PNG_BYTES),
         "svg" => ("image/svg+xml", MAX_SVG_BYTES),
+        "ico" => ("image/x-icon", MAX_ICO_BYTES),
         _ => return None,
     };
     let meta = fs::metadata(path).ok()?;
@@ -33,7 +35,7 @@ pub fn encode_image_file_as_data_url(path: &Path) -> Option<String> {
 
 /// Extracts a native application icon and returns it as a base64 `data:` URL.
 pub fn extract_icon_data_url(req: &IconRequest) -> Option<String> {
-    // 1. Direct PNG / SVG file fast-path on all platforms
+    // 1. Direct PNG / SVG / ICO file fast-path on all platforms
     if let Some(src) = req.icon_source.as_deref() {
         let p = Path::new(src);
         if let Some(url) = encode_image_file_as_data_url(p) {
@@ -57,51 +59,151 @@ pub fn extract_icon_data_url(req: &IconRequest) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn extract_windows_icon(req: &IconRequest) -> Option<String> {
-    use crate::scanner::parsers::{
-        is_generic_windows_host, normalize_windows_path, parse_uninstall_command,
-    };
-    use windows_icons::{get_icon_base64_by_path_with_size, IconSize};
+fn extract_windows_file_icon(path: &Path) -> Option<String> {
+    use windows_icons::{get_icon_base64_by_path, get_icon_base64_by_path_with_size, IconSize};
 
-    let mut candidates = Vec::new();
-    if let Some(src) = req.icon_source.as_deref() {
-        let cleaned = normalize_windows_path(src);
-        if !cleaned.is_empty() {
-            candidates.push(cleaned);
-        }
+    // CRITICAL: Never pass a directory to Windows shell icon APIs — it yields the Explorer folder icon.
+    if !path.is_file() {
+        return None;
     }
-    if let Some(loc) = req.install_location.as_deref() {
-        let cleaned = normalize_windows_path(loc);
-        if !cleaned.is_empty() {
-            candidates.push(cleaned);
-        }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if matches!(ext.as_str(), "png" | "svg") {
+        return encode_image_file_as_data_url(path);
     }
-    if let Some(cmd) = req.uninstall_command.as_deref() {
-        if let Some((prog, _)) = parse_uninstall_command(cmd) {
-            let cleaned = normalize_windows_path(&prog);
-            if !cleaned.is_empty() {
-                candidates.push(cleaned);
+
+    if matches!(ext.as_str(), "exe" | "dll" | "ico") {
+        for size in [IconSize::Large, IconSize::Medium] {
+            if let Ok(b64) = get_icon_base64_by_path_with_size(path, size) {
+                if !b64.is_empty() {
+                    return Some(format!("data:image/png;base64,{b64}"));
+                }
             }
         }
-    }
-
-    for candidate in candidates {
-        if is_generic_windows_host(&candidate) {
-            continue;
-        }
-        let path = Path::new(&candidate);
-        if !path.exists() {
-            continue;
-        }
-        if let Some(url) = encode_image_file_as_data_url(path) {
-            return Some(url);
-        }
-        if let Ok(b64) = get_icon_base64_by_path_with_size(path, IconSize::Medium) {
+        if let Ok(b64) = get_icon_base64_by_path(path) {
             if !b64.is_empty() {
                 return Some(format!("data:image/png;base64,{b64}"));
             }
         }
+        if ext == "ico" {
+            return encode_image_file_as_data_url(path);
+        }
     }
+
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn extract_windows_icon(req: &IconRequest) -> Option<String> {
+    use crate::models::AppSource;
+    use crate::scanner::parsers::{
+        find_ico_in_dir, find_primary_exe_in_dir, is_generic_windows_host,
+        mirror_program_files_path, normalize_windows_path, parse_appx_manifest_xml,
+        parse_uninstall_command, parse_windows_icon_path, resolve_appx_logo_file,
+        resolve_windows_uninstaller_path,
+    };
+
+    let app_name = req.name.as_deref().unwrap_or("");
+
+    // Store / Appx apps: ONLY read manifest logo PNG assets; never pass package dir to shell APIs.
+    if req.source == Some(AppSource::Appx) {
+        if let Some(src) = req.icon_source.as_deref() {
+            let cleaned = normalize_windows_path(src);
+            if let Some(url) = extract_windows_file_icon(Path::new(&cleaned)) {
+                return Some(url);
+            }
+        }
+        if let Some(loc_raw) = req.install_location.as_deref() {
+            let loc = normalize_windows_path(loc_raw);
+            let dir = Path::new(&loc);
+            if dir.is_dir() {
+                let manifest_path = dir.join("AppxManifest.xml");
+                if let Ok(xml) = fs::read_to_string(&manifest_path) {
+                    let meta = parse_appx_manifest_xml(&xml);
+                    if let Some(logo_file) = resolve_appx_logo_file(dir, &meta.logo_paths) {
+                        if let Some(url) = extract_windows_file_icon(&logo_file) {
+                            return Some(url);
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    // 1. Explicit icon_source file (DisplayIcon / pre-resolved exe/ico) + mirrored Program Files check
+    if let Some(src_raw) = req.icon_source.as_deref() {
+        let parsed = parse_windows_icon_path(src_raw).unwrap_or_else(|| normalize_windows_path(src_raw));
+        if !parsed.is_empty() && !is_generic_windows_host(&parsed) {
+            if let Some(url) = extract_windows_file_icon(Path::new(&parsed)) {
+                return Some(url);
+            }
+            if let Some(mirrored) = mirror_program_files_path(&parsed) {
+                if let Some(url) = extract_windows_file_icon(Path::new(&mirrored)) {
+                    return Some(url);
+                }
+            }
+        }
+    }
+
+    // 2. Primary executable or .ico inside install_location (and mirrored Program Files)
+    if let Some(loc_raw) = req.install_location.as_deref() {
+        let loc = normalize_windows_path(loc_raw);
+        let mut dirs = vec![loc];
+        if let Some(mirrored) = mirror_program_files_path(&dirs[0]) {
+            dirs.push(mirrored);
+        }
+        for dir_str in &dirs {
+            let dir = Path::new(dir_str);
+            if !dir.is_dir() {
+                continue;
+            }
+            if let Some(exe) = find_primary_exe_in_dir(dir, app_name) {
+                if let Some(url) = extract_windows_file_icon(&exe) {
+                    return Some(url);
+                }
+            }
+            if let Some(ico) = find_ico_in_dir(dir, app_name) {
+                if let Some(url) = extract_windows_file_icon(&ico) {
+                    return Some(url);
+                }
+            }
+        }
+    }
+
+    // 3. Parent/grandparent directory of uninstaller (e.g., Chrome Application/<ver>/Installer/setup.exe),
+    //    then the uninstaller file itself (non-generic only).
+    if let Some(cmd) = req.uninstall_command.as_deref() {
+        if let Some((prog, _)) = parse_uninstall_command(cmd) {
+            let resolved = resolve_windows_uninstaller_path(&prog, req.install_location.as_deref());
+            if !resolved.is_empty() && !is_generic_windows_host(&resolved) {
+                let uninst_path = Path::new(&resolved);
+                if let Some(parent) = uninst_path.parent() {
+                    if let Some(exe) = find_primary_exe_in_dir(parent, app_name) {
+                        if let Some(url) = extract_windows_file_icon(&exe) {
+                            return Some(url);
+                        }
+                    }
+                    if let Some(grandparent) = parent.parent() {
+                        if let Some(exe) = find_primary_exe_in_dir(grandparent, app_name) {
+                            if let Some(url) = extract_windows_file_icon(&exe) {
+                                return Some(url);
+                            }
+                        }
+                    }
+                }
+                if let Some(url) = extract_windows_file_icon(uninst_path) {
+                    return Some(url);
+                }
+            }
+        }
+    }
+
     None
 }
 
@@ -191,7 +293,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn encodes_png_and_svg_files_to_data_urls() {
+    fn encodes_png_svg_and_ico_files_and_rejects_directories() {
         let dir = TempDir::new().unwrap();
         let svg_path = dir.path().join("app.svg");
         fs::write(&svg_path, r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#).unwrap();
@@ -204,8 +306,16 @@ mod tests {
         let png_url = encode_image_file_as_data_url(&png_path).unwrap();
         assert!(png_url.starts_with("data:image/png;base64,"));
 
+        let ico_path = dir.path().join("app.ico");
+        fs::write(&ico_path, [0u8, 0, 1, 0, 1, 0]).unwrap();
+        let ico_url = encode_image_file_as_data_url(&ico_path).unwrap();
+        assert!(ico_url.starts_with("data:image/x-icon;base64,"));
+
         let txt_path = dir.path().join("ignored.txt");
         fs::write(&txt_path, "nope").unwrap();
         assert!(encode_image_file_as_data_url(&txt_path).is_none());
+
+        // Directories must never be encoded or accepted as icon files
+        assert!(encode_image_file_as_data_url(dir.path()).is_none());
     }
 }

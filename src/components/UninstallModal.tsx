@@ -14,6 +14,7 @@ interface UninstallModalProps {
   settings: AppSettings;
   onClose: () => void;
   onCompleted: (removedIds: string[], lastApp: InstalledApp | null, openLeftovers: boolean) => void;
+  onSwitchToForceRemove?: (app: InstalledApp) => void;
 }
 
 export function UninstallModal({
@@ -21,6 +22,7 @@ export function UninstallModal({
   settings,
   onClose,
   onCompleted,
+  onSwitchToForceRemove,
 }: UninstallModalProps) {
   const { t } = useI18n();
   const titleId = useId();
@@ -321,6 +323,15 @@ export function UninstallModal({
         )}
         {phase === 'done' && (
           <>
+            {isSingle && failed > 0 && onSwitchToForceRemove && (
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => onSwitchToForceRemove(apps[0])}
+              >
+                {t.uninstallModal.switchToForce}
+              </button>
+            )}
             {isSingle && succeeded > 0 && (
               <button
                 type="button"
@@ -332,7 +343,7 @@ export function UninstallModal({
             )}
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn btn-neutral"
               autoFocus
               onClick={onClose}
             >

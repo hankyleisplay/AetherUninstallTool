@@ -52,6 +52,10 @@ pub struct InstalledApp {
 pub struct IconRequest {
     pub id: String,
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub source: Option<AppSource>,
+    #[serde(default)]
     pub icon_source: Option<String>,
     #[serde(default)]
     pub install_location: Option<String>,

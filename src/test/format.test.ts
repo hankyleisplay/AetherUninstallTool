@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { formatBytes, getAppInitials, sortApps } from '../lib/format';
+import {
+  calcRelativeSizePercent,
+  formatAppSubtitle,
+  formatBytes,
+  getAppInitials,
+  sortApps,
+} from '../lib/format';
 import type { InstalledApp } from '../types';
 
 const sample = (id: string, name: string, sizeBytes: number): InstalledApp => ({
@@ -45,5 +51,17 @@ describe('format helpers', () => {
       'App 2',
       'App 10',
     ]);
+  });
+
+  it('formats clean subtitles without GUIDs and computes relative size percentages', () => {
+    expect(formatAppSubtitle('Win32', '131.0.6778.204')).toBe('Win32 · 131.0.6778.204');
+    expect(formatAppSubtitle('Store / Appx', '0.0.0')).toBe('Store / Appx');
+    expect(formatAppSubtitle('MSI', '')).toBe('MSI');
+
+    expect(calcRelativeSizePercent(1000, 1000)).toBe(100);
+    expect(calcRelativeSizePercent(500, 1000)).toBe(50);
+    expect(calcRelativeSizePercent(1, 1000)).toBe(3);
+    expect(calcRelativeSizePercent(0, 1000)).toBe(0);
+    expect(calcRelativeSizePercent(100, 0)).toBe(0);
   });
 });

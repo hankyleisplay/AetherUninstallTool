@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../App';
 import { I18nProvider } from '../i18n';
 import { bridge, resetMockBridgeState } from '../lib/bridge';
@@ -11,7 +11,7 @@ describe('AetherUninstallTool UI', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders applications with native icons, searches, switches language without rescanning, and opens leftover modal', async () => {
+  it('renders clean card list without GUIDs or Publisher column, hides system GUID Appx by default, opens slide-in Inspector, and switches language without rescanning', async () => {
     const listSpy = vi.spyOn(bridge, 'listInstalledApps');
 
     const { container } = render(
@@ -29,16 +29,51 @@ describe('AetherUninstallTool UI', () => {
     });
     expect(listSpy).toHaveBeenCalledTimes(1);
 
-    // Search filters list down cleanly
+    const listEl = screen.getByRole('list');
+    const items = within(listEl).getAllByRole('listitem');
+    // Default sort is sizeBytes descending -> Blender is first (largest, 100% bar)
+    expect(items[0]).toHaveTextContent('Blender');
+    const firstBar = items[0].querySelector('.size-bar-fill') as HTMLElement | null;
+    expect(firstBar?.style.inlineSize).toBe('100%');
+
+    // System GUID Appx MUST be hidden by default
+    expect(
+      within(listEl).queryByText('1527c705-839a-4832-9118-54d4bd6a0c89'),
+    ).not.toBeInTheDocument();
+
+    // No GUIDs and no Publisher column text inside list rows
+    expect(listEl.textContent).not.toContain('{23170F69-40C1-2702-2409-000001000000}');
+    expect(listEl.textContent).not.toContain('{44E83376-CE68-45EB-9B3C-1234567890AB}');
+    expect(listEl.textContent).not.toContain('Google LLC');
+    expect(listEl.textContent).not.toContain('Microsoft Corporation');
+
+    // 7-Zip falls back to brand-colored monogram square (no mock image)
+    const zipRow = items.find((el) => el.getAttribute('data-app-id') === 'msi:7zip');
+    expect(zipRow).toBeTruthy();
+    expect(zipRow!.querySelector('.app-glyph')).toBeInTheDocument();
+
+    // Click 7-Zip -> slide-in Inspector opens and reveals GUID + Publisher + red Uninstall button
+    fireEvent.click(zipRow!);
+    const inspector = container.querySelector('aside.inspector-drawer') as HTMLElement;
+    expect(inspector.getAttribute('data-open')).toBe('true');
+    expect(inspector).toHaveTextContent('{23170F69-40C1-2702-2409-000001000000}');
+    expect(inspector).toHaveTextContent('Igor Pavlov');
+
+    const uninstallBtn = within(inspector).getByRole('button', { name: '解除安裝' });
+    expect(uninstallBtn.className).toContain('btn-danger');
+    const scanBtn = within(inspector).getByRole('button', { name: '掃描殘留檔案' });
+    expect(scanBtn.className).toContain('btn-neutral');
+
+    // Search filters list down cleanly and open leftover modal via Inspector
     const search = screen.getByLabelText('搜尋應用程式');
     fireEvent.change(search, { target: { value: 'Obsidian' } });
     await waitFor(() => {
-      expect(screen.queryByText('Visual Studio Code')).not.toBeInTheDocument();
-      expect(screen.getAllByText('Obsidian').length).toBeGreaterThan(0);
+      expect(within(screen.getByRole('list')).queryByText('Visual Studio Code')).not.toBeInTheDocument();
+      expect(within(screen.getByRole('list')).getByText('Obsidian')).toBeInTheDocument();
     });
 
-    // Open leftover scan modal for Obsidian
-    fireEvent.click(screen.getByRole('button', { name: '掃描殘留 Obsidian' }));
+    fireEvent.click(within(screen.getByRole('list')).getByText('Obsidian'));
+    fireEvent.click(within(inspector).getByRole('button', { name: '掃描殘留檔案' }));
     await waitFor(() => {
       expect(screen.getByText(/深度殘留掃描 — Obsidian/)).toBeInTheDocument();
     });
@@ -50,6 +85,19 @@ describe('AetherUninstallTool UI', () => {
       expect(screen.getByRole('heading', { name: 'Installed Applications' })).toBeInTheDocument();
     });
     expect(listSpy).toHaveBeenCalledTimes(1);
+
+    // Clear search and toggle "Show system components" switch -> GUID system app appears
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+    const sysSwitch = screen.getByRole('switch', { name: 'Show system components' });
+    expect(sysSwitch).toHaveAttribute('aria-checked', 'false');
+    fireEvent.click(sysSwitch);
+
+    await waitFor(() => {
+      expect(
+        within(screen.getByRole('list')).getByText('1527c705-839a-4832-9118-54d4bd6a0c89'),
+      ).toBeInTheDocument();
+    });
+    expect(listSpy).toHaveBeenCalledTimes(2);
   });
 
   it('navigates to Broken Entries, Logs & Backups, and Settings (with update controls)', async () => {
@@ -69,7 +117,9 @@ describe('AetherUninstallTool UI', () => {
       .find((el) => el.classList.contains('nav-item'));
     expect(brokenNavBtn).toBeTruthy();
     fireEvent.click(brokenNavBtn!);
-    expect(screen.getByText(/找不到安裝目錄：/)).toBeInTheDocument();
+    expect(
+      within(screen.getByRole('list')).getByText(/找不到安裝目錄：/),
+    ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /日誌與備份/ }));
     expect(screen.getByRole('heading', { name: '操作日誌與安全備份' })).toBeInTheDocument();

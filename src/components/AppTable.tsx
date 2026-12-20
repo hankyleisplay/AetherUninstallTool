@@ -1,14 +1,12 @@
-import { useEffect, useId, useRef } from 'react';
-import {
-  ArrowDown,
-  ArrowUp,
-  ArrowUpDown,
-  SearchCheck,
-  ShieldAlert,
-  Trash2,
-} from 'lucide-react';
+import type { CSSProperties } from 'react';
+import { ArrowDown, ArrowUp, CheckSquare } from 'lucide-react';
 import { interpolate, useI18n } from '../i18n';
-import { formatBytes, formatDate } from '../lib/format';
+import {
+  calcRelativeSizePercent,
+  formatAppSubtitle,
+  formatBrokenReason,
+  formatBytes,
+} from '../lib/format';
 import type { InstalledApp, SortDirection, SortField } from '../types';
 import { AppIcon } from './AppIcon';
 
@@ -17,15 +15,15 @@ interface AppTableProps {
   icons: Record<string, string>;
   selectedIds: Set<string>;
   activeAppId: string | null;
+  removingIds: Set<string>;
+  batchMode: boolean;
   sortField: SortField;
   sortDirection: SortDirection;
   onSort: (field: SortField) => void;
+  onToggleBatchMode: () => void;
   onToggleSelect: (id: string) => void;
   onToggleSelectAll: () => void;
   onActivateRow: (app: InstalledApp) => void;
-  onUninstall: (app: InstalledApp) => void;
-  onScanLeftovers: (app: InstalledApp) => void;
-  onForceRemove: (app: InstalledApp) => void;
   statusMessage: string;
   isBrokenView: boolean;
 }
@@ -35,41 +33,39 @@ export function AppTable({
   icons,
   selectedIds,
   activeAppId,
+  removingIds,
+  batchMode,
   sortField,
   sortDirection,
   onSort,
+  onToggleBatchMode,
   onToggleSelect,
   onToggleSelectAll,
   onActivateRow,
-  onUninstall,
-  onScanLeftovers,
-  onForceRemove,
   statusMessage,
   isBrokenView,
 }: AppTableProps) {
-  const { locale, t } = useI18n();
-  const captionId = useId();
-  const regionRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (regionRef.current) {
-      regionRef.current.scrollLeft = 0;
-    }
-  }, [isBrokenView]);
+  const { t } = useI18n();
 
   const allSelected =
     apps.length > 0 && apps.every((app) => selectedIds.has(app.id));
   const someSelected =
     !allSelected && apps.some((app) => selectedIds.has(app.id));
+  const showBatchControls = batchMode || selectedIds.size > 0;
+
+  const maxSizeBytes = apps.reduce(
+    (max, app) => (app.sizeBytes > max ? app.sizeBytes : max),
+    0,
+  );
 
   const renderSortIcon = (field: SortField) => {
     if (sortField !== field) {
-      return <ArrowUpDown size={13} aria-hidden="true" />;
+      return null;
     }
     return sortDirection === 'ascending' ? (
-      <ArrowUp size={13} aria-hidden="true" />
+      <ArrowUp size={12} aria-hidden="true" />
     ) : (
-      <ArrowDown size={13} aria-hidden="true" />
+      <ArrowDown size={12} aria-hidden="true" />
     );
   };
 
@@ -83,235 +79,163 @@ export function AppTable({
   }
 
   return (
-    <>
+    <section
+      className="app-list-wrap"
+      aria-label={isBrokenView ? t.header.brokenTitle : t.table.caption}
+    >
       <p role="status" className="visually-hidden">
         {statusMessage}
       </p>
+
+      <div className="app-list-header">
+        <div className="list-header-left">
+          {showBatchControls && (
+            <input
+              type="checkbox"
+              className="row-check"
+              aria-label={t.table.selectAll}
+              checked={allSelected}
+              ref={(el) => {
+                if (el) {
+                  el.indeterminate = someSelected;
+                }
+              }}
+              onChange={onToggleSelectAll}
+            />
+          )}
+          <span className="list-count">
+            {interpolate(t.table.itemCount, { count: apps.length })}
+          </span>
+        </div>
+
+        <div className="list-header-right">
+          <div role="group" aria-label={t.toolbar.sortLabel} style={{ display: 'inline-flex', gap: 2 }}>
+            {(
+              [
+                ['sizeBytes', t.table.colSize],
+                ['name', t.table.colName],
+                ['installDate', t.table.colDate],
+              ] as Array<[SortField, string]>
+            ).map(([field, label]) => (
+              <button
+                key={field}
+                type="button"
+                className={`sort-pill${sortField === field ? ' active' : ''}`}
+                aria-pressed={sortField === field}
+                onClick={() => onSort(field)}
+              >
+                <span>{label}</span>
+                {renderSortIcon(field)}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            className={`btn btn-sm${showBatchControls ? ' btn-neutral' : ' btn-ghost'}`}
+            aria-pressed={showBatchControls}
+            onClick={onToggleBatchMode}
+          >
+            <CheckSquare size={13} aria-hidden="true" />
+            <span>{t.toolbar.batchMode}</span>
+          </button>
+        </div>
+      </div>
+
       <div
-        ref={regionRef}
-        role="region"
-        aria-labelledby={captionId}
-        tabIndex={0}
-        className="table-region scroller"
+        className={`app-list${showBatchControls ? ' batch-mode' : ''}`}
+        role="list"
       >
-        <table className="data-table">
-          <caption id={captionId} className="visually-hidden">
-            {isBrokenView ? t.header.brokenTitle : t.table.caption}
-          </caption>
-          <thead>
-            <tr>
-              <th scope="col" className="col-check">
+        {apps.map((app, index) => {
+          const isChecked = selectedIds.has(app.id);
+          const isActive = activeAppId === app.id;
+          const isRemoving = removingIds.has(app.id);
+          const pct = calcRelativeSizePercent(app.sizeBytes, maxSizeBytes);
+          const subtitle = formatAppSubtitle(t.sources[app.source], app.version);
+          const delayStyle = {
+            '--enter-delay': `${Math.min(index, 18) * 20}ms`,
+          } as CSSProperties;
+
+          return (
+            <div
+              key={app.id}
+              role="listitem"
+              tabIndex={0}
+              data-app-id={app.id}
+              style={delayStyle}
+              className={`app-card${isActive ? ' active' : ''}${isChecked ? ' checked' : ''}${isRemoving ? ' removing' : ''}`}
+              onClick={() => onActivateRow(app)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onActivateRow(app);
+                }
+              }}
+            >
+              <div
+                className="app-card-check"
+                onClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => e.stopPropagation()}
+              >
                 <input
                   type="checkbox"
                   className="row-check"
-                  aria-label={t.table.selectAll}
-                  checked={allSelected}
-                  ref={(el) => {
-                    if (el) {
-                      el.indeterminate = someSelected;
-                    }
-                  }}
-                  onChange={onToggleSelectAll}
+                  checked={isChecked}
+                  aria-label={interpolate(t.table.selectRow, {
+                    name: app.name,
+                  })}
+                  onChange={() => onToggleSelect(app.id)}
                 />
-              </th>
-              <th
-                scope="col"
-                aria-sort={sortField === 'name' ? sortDirection : undefined}
-              >
-                <button
-                  type="button"
-                  className="sort-btn"
-                  aria-description="Sortable"
-                  onClick={() => onSort('name')}
-                >
-                  <span>{t.table.colName}</span>
-                  <span className="sort-indicator">{renderSortIcon('name')}</span>
-                </button>
-              </th>
-              <th
-                scope="col"
-                className="col-publisher"
-                aria-sort={sortField === 'publisher' ? sortDirection : undefined}
-              >
-                <button
-                  type="button"
-                  className="sort-btn"
-                  aria-description="Sortable"
-                  onClick={() => onSort('publisher')}
-                >
-                  <span>{t.table.colPublisher}</span>
-                  <span className="sort-indicator">
-                    {renderSortIcon('publisher')}
-                  </span>
-                </button>
-              </th>
-              <th
-                scope="col"
-                className="col-version"
-                aria-sort={sortField === 'version' ? sortDirection : undefined}
-              >
-                <button
-                  type="button"
-                  className="sort-btn"
-                  aria-description="Sortable"
-                  onClick={() => onSort('version')}
-                >
-                  <span>{t.table.colVersion}</span>
-                  <span className="sort-indicator">
-                    {renderSortIcon('version')}
-                  </span>
-                </button>
-              </th>
-              <th
-                scope="col"
-                className="col-num"
-                aria-sort={sortField === 'sizeBytes' ? sortDirection : undefined}
-              >
-                <button
-                  type="button"
-                  className="sort-btn align-end"
-                  aria-description="Sortable"
-                  onClick={() => onSort('sizeBytes')}
-                >
-                  <span>{t.table.colSize}</span>
-                  <span className="sort-indicator">
-                    {renderSortIcon('sizeBytes')}
-                  </span>
-                </button>
-              </th>
-              <th
-                scope="col"
-                className="col-num col-date"
-                aria-sort={
-                  sortField === 'installDate' ? sortDirection : undefined
-                }
-              >
-                <button
-                  type="button"
-                  className="sort-btn align-end"
-                  aria-description="Sortable"
-                  onClick={() => onSort('installDate')}
-                >
-                  <span>{t.table.colDate}</span>
-                  <span className="sort-indicator">
-                    {renderSortIcon('installDate')}
-                  </span>
-                </button>
-              </th>
-              <th scope="col" className="col-actions">
-                {t.table.colActions}
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {apps.map((app) => {
-              const isChecked = selectedIds.has(app.id);
-              const isActive = activeAppId === app.id;
-              return (
-                <tr
-                  key={app.id}
-                  className={isActive ? 'selected' : undefined}
-                  onClick={() => onActivateRow(app)}
-                >
-                  <td
-                    className="col-check"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <input
-                      type="checkbox"
-                      className="row-check"
-                      checked={isChecked}
-                      aria-label={interpolate(t.table.selectRow, {
-                        name: app.name,
-                      })}
-                      onChange={() => onToggleSelect(app.id)}
-                    />
-                  </td>
-                  <td>
-                    <div className="app-cell">
-                      <AppIcon
-                        name={app.name}
-                        isBroken={app.isBroken}
-                        iconUrl={icons[app.id]}
-                      />
-                      <div className="app-cell-meta">
-                        <div className="app-cell-title-row">
-                          <span className="app-name">{app.name}</span>
-                          {app.isBroken && (
-                            <span className="badge badge-danger">
-                              {t.table.badgeBroken}
-                            </span>
-                          )}
-                          {app.isSystem && (
-                            <span className="badge badge-caution">
-                              {t.table.badgeSystem}
-                            </span>
-                          )}
-                        </div>
-                        <span className="app-sub">
-                          {t.sources[app.source]}
-                          {app.bundleOrPackageId
-                            ? ` · ${app.bundleOrPackageId}`
-                            : ''}
-                        </span>
-                      </div>
-                    </div>
-                  </td>
-                  <td className="col-publisher" title={app.publisher}>
-                    {app.publisher}
-                  </td>
-                  <td className="col-version mono" title={app.version}>
-                    {app.version}
-                  </td>
-                  <td className="col-num" data-value={app.sizeBytes}>
-                    {formatBytes(app.sizeBytes)}
-                  </td>
-                  <td
-                    className="col-num col-date"
-                    data-value={app.installDate ?? ''}
-                  >
-                    {formatDate(app.installDate, locale, t.table.unknownDate)}
-                  </td>
-                  <td
-                    className="col-actions"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <div className="row-actions">
-                      <button
-                        type="button"
-                        className="btn btn-icon btn-sm"
-                        aria-label={`${t.table.actionUninstall} ${app.name}`}
-                        title={t.table.actionUninstall}
-                        onClick={() => onUninstall(app)}
-                      >
-                        <Trash2 size={14} aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-icon btn-sm"
-                        aria-label={`${t.table.actionScan} ${app.name}`}
-                        title={t.table.actionScan}
-                        onClick={() => onScanLeftovers(app)}
-                      >
-                        <SearchCheck size={14} aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger-ghost btn-icon btn-sm"
-                        aria-label={`${t.table.actionForce} ${app.name}`}
-                        title={t.table.actionForce}
-                        onClick={() => onForceRemove(app)}
-                      >
-                        <ShieldAlert size={14} aria-hidden="true" />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+              </div>
+
+              <div className="app-card-main">
+                <AppIcon
+                  name={app.name}
+                  isBroken={app.isBroken}
+                  iconUrl={icons[app.id]}
+                />
+                <div className="app-cell-meta">
+                  <div className="app-cell-title-row">
+                    <span className="app-name">{app.name}</span>
+                    {app.isBroken && (
+                      <span className="badge badge-danger">
+                        {t.table.badgeBroken}
+                      </span>
+                    )}
+                    {app.isSystem && (
+                      <span className="badge badge-caution">
+                        {t.table.badgeSystem}
+                      </span>
+                    )}
+                  </div>
+                  <span className="app-sub tabular">{subtitle}</span>
+                  {isBrokenView && app.brokenReason && (
+                    <span className="app-broken-note">
+                      {formatBrokenReason(
+                        app.brokenReason,
+                        t.brokenReasons,
+                        t.inspector.none,
+                      )}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="app-size-col" data-size-bytes={app.sizeBytes}>
+                <span className="app-size-value">
+                  {formatBytes(app.sizeBytes)}
+                </span>
+                <div className="size-bar-track" aria-hidden="true">
+                  <div
+                    className="size-bar-fill"
+                    style={{ inlineSize: `${pct}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          );
+        })}
       </div>
-    </>
+    </section>
   );
 }
