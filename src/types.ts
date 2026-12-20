@@ -219,7 +219,12 @@ export interface UpdateInstallResult {
   willExit: boolean;
 }
 
-export type NavSection = 'apps' | 'broken' | 'logs' | 'settings';
+export interface DemoSandboxResult {
+  affectedCount: number;
+  message: string;
+}
+
+export type NavSection = 'apps' | 'broken' | 'demo' | 'logs' | 'settings';
 export type SortField = 'name' | 'publisher' | 'version' | 'sizeBytes' | 'installDate';
 export type SortDirection = 'ascending' | 'descending';
 export type ThemeMode = 'system' | 'light' | 'dark';

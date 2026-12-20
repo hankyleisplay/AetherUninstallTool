@@ -2,6 +2,7 @@ import { useId } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
+  FlaskConical,
   History,
   LayoutGrid,
   Settings,
@@ -16,6 +17,7 @@ interface SidebarProps {
   onSelectSection: (section: NavSection) => void;
   totalApps: number;
   brokenCount: number;
+  demoCount: number;
   totalBytes: number;
   platformOs: string;
   platformArch: string;
@@ -34,6 +36,7 @@ export function Sidebar({
   onSelectSection,
   totalApps,
   brokenCount,
+  demoCount,
   totalBytes,
   platformOs,
   platformArch,
@@ -83,6 +86,17 @@ export function Sidebar({
           <span className={`nav-count${brokenCount > 0 ? ' warn' : ''}`}>
             {brokenCount}
           </span>
+        </button>
+
+        <button
+          type="button"
+          className={`nav-item${activeSection === 'demo' ? ' active' : ''}`}
+          aria-current={activeSection === 'demo' ? 'page' : undefined}
+          onClick={() => onSelectSection('demo')}
+        >
+          <FlaskConical size={16} aria-hidden="true" />
+          <span className="truncate">{t.nav.demo}</span>
+          <span className="nav-count">{demoCount}</span>
         </button>
 
         <button

@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 
-use winreg::enums::{
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
-};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use walkdir::WalkDir;
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
 use winreg::{RegKey, HKEY};
 
 use crate::error::AppError;
@@ -16,11 +17,13 @@ use crate::models::{
     AppSource, FailedItemError, InstalledApp, LeftoverItem, LeftoverKind, RiskLevel,
     UninstallOptions, UninstallResult,
 };
-use crate::safety::{delete_path_safely, validate_registry_key};
+use crate::safety::{
+    compute_path_size, delete_path_safely, validate_deletable_path, validate_registry_key,
+};
 use crate::scanner::home_dir;
 use crate::scanner::parsers::{
     clean_x509_publisher, find_fallback_uninstaller_in_dir, find_ico_in_dir,
-    find_primary_exe_in_dir, is_generic_windows_host, is_guid_like, is_system_appx,
+    find_primary_exe_in_dir, is_generic_windows_host, is_guid_like, is_self_app, is_system_appx,
     is_valid_appx_package_name, mirror_program_files_path, normalize_windows_path, parse_appx_json,
     parse_appx_manifest_xml, parse_uninstall_command, parse_windows_icon_path,
     parse_windows_install_date, resolve_appx_logo_file, resolve_windows_uninstaller_path,
@@ -109,6 +112,7 @@ fn read_registry_uninstall_root(
     subkey_path: &str,
     flags: u32,
     include_system: bool,
+    current_exe_dir: Option<&Path>,
     seen: &mut HashSet<String>,
     apps: &mut Vec<InstalledApp>,
 ) {
@@ -164,6 +168,15 @@ fn read_registry_uninstall_root(
         };
 
         let full_reg_key = format!(r"{hive_label}\{subkey_path}\{entry_name}");
+        if is_self_app(
+            &display_name,
+            Some(&entry_name),
+            install_loc_opt.as_deref(),
+            Some(&full_reg_key),
+            current_exe_dir,
+        ) {
+            continue;
+        }
         let is_msi =
             windows_installer == 1 || uninstall_string.to_ascii_lowercase().contains("msiexec");
 
@@ -253,7 +266,7 @@ fn read_registry_uninstall_root(
     }
 }
 
-fn scan_registry_apps(include_system: bool) -> Vec<InstalledApp> {
+fn scan_registry_apps(include_system: bool, current_exe_dir: Option<&Path>) -> Vec<InstalledApp> {
     let mut apps = Vec::new();
     let mut seen = HashSet::new();
 
@@ -267,8 +280,8 @@ fn scan_registry_apps(include_system: bool) -> Vec<InstalledApp> {
         (
             HKEY_LOCAL_MACHINE,
             "HKLM",
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-            KEY_WOW64_32KEY,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            KEY_WOW64_64KEY,
         ),
         (
             HKEY_CURRENT_USER,
@@ -279,7 +292,16 @@ fn scan_registry_apps(include_system: bool) -> Vec<InstalledApp> {
     ];
 
     for (hive, label, path, flags) in paths {
-        read_registry_uninstall_root(hive, label, path, flags, include_system, &mut seen, &mut apps);
+        read_registry_uninstall_root(
+            hive,
+            label,
+            path,
+            flags,
+            include_system,
+            current_exe_dir,
+            &mut seen,
+            &mut apps,
+        );
     }
 
     apps
@@ -297,7 +319,7 @@ fn clean_start_app_name(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn scan_appx_apps(include_system: bool) -> Vec<InstalledApp> {
+fn scan_appx_apps(include_system: bool, current_exe_dir: Option<&Path>) -> Vec<InstalledApp> {
     let mut apps = Vec::new();
     let mut seen = HashSet::new();
 
@@ -337,6 +359,15 @@ fn scan_appx_apps(include_system: bool) -> Vec<InstalledApp> {
                 }
 
                 let display_name = resolved_display_name.unwrap_or_else(|| rec.name.clone());
+                if is_self_app(
+                    &display_name,
+                    Some(&rec.package_full_name),
+                    install_location.as_deref(),
+                    None,
+                    current_exe_dir,
+                ) {
+                    continue;
+                }
                 let publisher = manifest
                     .as_ref()
                     .and_then(|m| m.publisher_display_name.clone())
@@ -397,8 +428,13 @@ fn scan_appx_apps(include_system: bool) -> Vec<InstalledApp> {
 }
 
 pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
-    let reg_handle = thread::spawn(move || scan_registry_apps(include_system));
-    let appx_handle = thread::spawn(move || scan_appx_apps(include_system));
+    let exe_dir_reg = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let exe_dir_appx = exe_dir_reg.clone();
+
+    let reg_handle = thread::spawn(move || scan_registry_apps(include_system, exe_dir_reg.as_deref()));
+    let appx_handle = thread::spawn(move || scan_appx_apps(include_system, exe_dir_appx.as_deref()));
 
     let mut apps = reg_handle.join().unwrap_or_default();
     let appx_apps = appx_handle.join().unwrap_or_default();
@@ -687,18 +723,128 @@ pub fn uninstall_single_app(
     })
 }
 
+fn registry_key_exists(key: &str) -> bool {
+    hidden_command("reg")
+        .args(["query", key])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn is_hklm_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    upper.starts_with("HKLM\\") || upper.starts_with("HKEY_LOCAL_MACHINE\\")
+}
+
+fn delete_registry_key_non_elevated(key: &str) -> Result<bool, AppError> {
+    validate_registry_key(key)?;
+    if !registry_key_exists(key) {
+        return Ok(false);
+    }
+    let output = hidden_command("reg").args(["delete", key, "/f"]).output()?;
+    if output.status.success() || !registry_key_exists(key) {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let reason = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("reg delete exited with status {:?}", output.status.code())
+    };
+    Err(AppError::CommandFailed(reason))
+}
+
 pub fn delete_registry_key_safely(key: &str, dry_run: bool) -> Result<u64, AppError> {
     validate_registry_key(key)?;
     if dry_run {
         return Ok(0);
     }
-    let output = hidden_command("reg").args(["delete", key, "/f"]).output()?;
-    if !output.status.success() {
-        return Err(AppError::CommandFailed(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+    match delete_registry_key_non_elevated(key) {
+        Ok(_) => Ok(0),
+        Err(err) if is_hklm_key(key) => {
+            let args = vec!["delete".to_string(), key.to_string(), "/f".to_string()];
+            match run_elevated_powershell("reg.exe", &args, None) {
+                Ok(out) if out.status.success() || !registry_key_exists(key) => Ok(0),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    Err(AppError::CommandFailed(if !stderr.is_empty() {
+                        stderr
+                    } else {
+                        err.to_string()
+                    }))
+                }
+                Err(_) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
     }
-    Ok(0)
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_recursive(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    if path.is_file() {
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+        return;
+    }
+    for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+        if let Ok(meta) = entry.metadata() {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(entry.path(), perms);
+            }
+        }
+    }
+}
+
+fn remove_appx_package(pkg: &str, dry_run: bool) -> Result<(), AppError> {
+    if !is_valid_appx_package_name(pkg) {
+        return Err(AppError::InvalidInput("Invalid Appx package name".to_string()));
+    }
+    if dry_run {
+        return Ok(());
+    }
+    let output = hidden_command("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("Remove-AppxPackage -Package '{pkg}'"),
+        ])
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let elev_args = vec![
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-Command".to_string(),
+        format!("Remove-AppxPackage -AllUsers -Package '{pkg}'"),
+    ];
+    if matches!(
+        run_elevated_powershell("powershell.exe", &elev_args, None),
+        Ok(elev_out) if elev_out.status.success()
+    ) {
+        return Ok(());
+    }
+    Err(AppError::CommandFailed(if !stderr.is_empty() {
+        stderr
+    } else {
+        format!("Remove-AppxPackage exited with status {:?}", output.status.code())
+    }))
 }
 
 pub fn force_remove_platform_entry(
@@ -711,31 +857,315 @@ pub fn force_remove_platform_entry(
     let mut freed = 0u64;
     let home = home_dir();
 
+    if app.source == AppSource::Appx {
+        if let Some(pkg) = app.bundle_or_package_id.as_deref() {
+            match remove_appx_package(pkg, dry_run) {
+                Ok(()) => removed.push(pkg.to_string()),
+                Err(err) => failed.push(FailedItemError {
+                    path: pkg.to_string(),
+                    reason: err.to_string(),
+                }),
+            }
+        }
+        return (removed, failed, freed);
+    }
+
     if let Some(loc_raw) = app.install_location.as_deref() {
         let loc = normalize_windows_path(loc_raw);
         if !loc.is_empty() {
-            match delete_path_safely(Path::new(&loc), prefer_trash, dry_run, home.as_deref()) {
+            let loc_path = Path::new(&loc);
+            match delete_path_safely(loc_path, prefer_trash, dry_run, home.as_deref()) {
                 Ok(bytes) => {
                     freed += bytes;
                     removed.push(loc);
                 }
+                Err(err) => {
+                    if !dry_run
+                        && loc_path.exists()
+                        && validate_deletable_path(loc_path, home.as_deref()).is_ok()
+                    {
+                        let size = compute_path_size(loc_path);
+                        clear_readonly_recursive(loc_path);
+                        let direct_res = if loc_path.is_dir() {
+                            fs::remove_dir_all(loc_path)
+                        } else {
+                            fs::remove_file(loc_path)
+                        };
+                        match direct_res {
+                            Ok(()) => {
+                                freed += size;
+                                removed.push(loc);
+                            }
+                            Err(_) => failed.push(FailedItemError {
+                                path: loc,
+                                reason: err.to_string(),
+                            }),
+                        }
+                    } else {
+                        failed.push(FailedItemError {
+                            path: loc,
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Attempt non-elevated registry delete first; any HKLM Access Denied errors
+    // are batched into a single UAC prompt by retry_force_remove_elevated.
+    if let Some(key) = app.registry_key.as_deref() {
+        if dry_run {
+            match validate_registry_key(key) {
+                Ok(()) => removed.push(key.to_string()),
                 Err(err) => failed.push(FailedItemError {
-                    path: loc,
+                    path: key.to_string(),
+                    reason: err.to_string(),
+                }),
+            }
+        } else {
+            match delete_registry_key_non_elevated(key) {
+                Ok(_) => removed.push(key.to_string()),
+                Err(err) => failed.push(FailedItemError {
+                    path: key.to_string(),
                     reason: err.to_string(),
                 }),
             }
         }
     }
 
-    if let Some(key) = app.registry_key.as_deref() {
-        match delete_registry_key_safely(key, dry_run) {
-            Ok(_) => removed.push(key.to_string()),
-            Err(err) => failed.push(FailedItemError {
-                path: key.to_string(),
-                reason: err.to_string(),
-            }),
+    (removed, failed, freed)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ElevatedForcePayload {
+    paths: Vec<String>,
+    reg_keys: Vec<String>,
+    prefer_trash: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ElevatedForceOutput {
+    #[serde(default)]
+    removed: Vec<String>,
+    #[serde(default)]
+    failed: Vec<FailedItemError>,
+}
+
+const ELEVATED_FORCE_PS1: &str = r#"param(
+    [Parameter(Mandatory=$true)][string]$PayloadPath,
+    [Parameter(Mandatory=$true)][string]$ResultPath
+)
+$ErrorActionPreference = 'Continue'
+$removed = New-Object System.Collections.Generic.List[string]
+$failed = New-Object System.Collections.Generic.List[object]
+
+try {
+    $raw = Get-Content -LiteralPath $PayloadPath -Raw -Encoding UTF8 -ErrorAction Stop
+    $payload = $raw | ConvertFrom-Json -ErrorAction Stop
+} catch {
+    @{ removed = @(); failed = @(@{ path = $PayloadPath; reason = $_.Exception.Message }) } | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $ResultPath -Encoding UTF8
+    exit 1
+}
+
+$useTrash = [bool]$payload.preferTrash
+if ($useTrash) {
+    try { Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop } catch { $useTrash = $false }
+}
+
+foreach ($p in @($payload.paths)) {
+    if ([string]::IsNullOrWhiteSpace($p)) { continue }
+    if (-not (Test-Path -LiteralPath $p)) {
+        $removed.Add($p)
+        continue
+    }
+    $deleted = $false
+    if ($useTrash) {
+        try {
+            $item = Get-Item -LiteralPath $p -Force -ErrorAction Stop
+            if ($item.PSIsContainer) {
+                [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, 'OnlyErrorDialogs', 'SendToRecycleBin')
+            } else {
+                [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin')
+            }
+            $deleted = -not (Test-Path -LiteralPath $p)
+        } catch {
+            $deleted = $false
+        }
+    }
+    if (-not $deleted) {
+        try {
+            $item = Get-Item -LiteralPath $p -Force -ErrorAction Stop
+            if ($item.PSIsContainer) {
+                Get-ChildItem -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                    try { $_.Attributes = 'Normal' } catch {}
+                }
+            }
+            try { $item.Attributes = 'Normal' } catch {}
+            Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+            $deleted = -not (Test-Path -LiteralPath $p)
+        } catch {
+            $failed.Add(@{ path = $p; reason = $_.Exception.Message })
+        }
+    }
+    if ($deleted) {
+        $removed.Add($p)
+    }
+}
+
+foreach ($k in @($payload.regKeys)) {
+    if ([string]::IsNullOrWhiteSpace($k)) { continue }
+    try {
+        & reg.exe query $k *> $null
+        if ($LASTEXITCODE -ne 0) {
+            $removed.Add($k)
+            continue
+        }
+        $out = & reg.exe delete $k /f 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            $removed.Add($k)
+        } else {
+            & reg.exe query $k *> $null
+            if ($LASTEXITCODE -ne 0) {
+                $removed.Add($k)
+            } else {
+                $msg = ($out | Out-String).Trim()
+                if ([string]::IsNullOrWhiteSpace($msg)) { $msg = "reg delete exited with code $LASTEXITCODE" }
+                $failed.Add(@{ path = $k; reason = $msg })
+            }
+        }
+    } catch {
+        $failed.Add(@{ path = $k; reason = $_.Exception.Message })
+    }
+}
+
+$result = @{
+    removed = @($removed)
+    failed = @($failed)
+}
+$result | ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath $ResultPath -Encoding UTF8
+"#;
+
+/// Batches all eligible failed Windows force-remove paths and HKLM keys into ONE UAC prompt.
+pub fn retry_force_remove_elevated(
+    removed_paths: &mut Vec<String>,
+    failed_items: &mut Vec<FailedItemError>,
+    freed_bytes: &mut u64,
+    prefer_trash: bool,
+) {
+    let home = home_dir();
+    let mut reg_keys = Vec::new();
+    let mut fs_paths = Vec::new();
+    let mut path_sizes = std::collections::HashMap::<String, u64>::new();
+    let mut retry_set = HashSet::new();
+
+    for item in failed_items.iter() {
+        let lower = item.path.to_ascii_lowercase();
+        if (lower.starts_with("hklm\\")
+            || lower.starts_with("hkey_local_machine\\")
+            || lower.starts_with("hkcu\\")
+            || lower.starts_with("hkey_current_user\\"))
+            && validate_registry_key(&item.path).is_ok()
+        {
+            if registry_key_exists(&item.path) {
+                reg_keys.push(item.path.clone());
+                retry_set.insert(item.path.clone());
+            } else {
+                // Already removed
+                removed_paths.push(item.path.clone());
+                retry_set.insert(item.path.clone());
+            }
+            continue;
+        }
+
+        let p = Path::new(&item.path);
+        if validate_deletable_path(p, home.as_deref()).is_ok() && p.exists() {
+            path_sizes.insert(item.path.clone(), compute_path_size(p));
+            fs_paths.push(item.path.clone());
+            retry_set.insert(item.path.clone());
         }
     }
 
-    (removed, failed, freed)
+    if reg_keys.is_empty() && fs_paths.is_empty() {
+        failed_items.retain(|f| !retry_set.contains(&f.path));
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir();
+    let job_id = Uuid::new_v4().to_string();
+    let payload_path = tmp_dir.join(format!("aether-force-{job_id}.json"));
+    let script_path = tmp_dir.join(format!("aether-force-{job_id}.ps1"));
+    let result_path = tmp_dir.join(format!("aether-force-{job_id}-out.json"));
+
+    let payload = ElevatedForcePayload {
+        paths: fs_paths.clone(),
+        reg_keys: reg_keys.clone(),
+        prefer_trash,
+    };
+
+    let write_ok = serde_json::to_string(&payload)
+        .ok()
+        .and_then(|json| fs::write(&payload_path, json).ok())
+        .and_then(|_| fs::write(&script_path, ELEVATED_FORCE_PS1).ok())
+        .is_some();
+
+    if !write_ok {
+        let _ = fs::remove_file(&payload_path);
+        let _ = fs::remove_file(&script_path);
+        return;
+    }
+
+    let ps_args = vec![
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-WindowStyle".to_string(),
+        "Hidden".to_string(),
+        "-File".to_string(),
+        script_path.to_string_lossy().to_string(),
+        "-PayloadPath".to_string(),
+        payload_path.to_string_lossy().to_string(),
+        "-ResultPath".to_string(),
+        result_path.to_string_lossy().to_string(),
+    ];
+
+    let _elev_res = run_elevated_powershell("powershell.exe", &ps_args, None);
+    let parsed_out = fs::read_to_string(&result_path)
+        .ok()
+        .and_then(|raw| {
+            let trimmed = raw.trim_start_matches('\u{feff}').trim();
+            serde_json::from_str::<ElevatedForceOutput>(trimmed).ok()
+        });
+
+    let _ = fs::remove_file(&payload_path);
+    let _ = fs::remove_file(&script_path);
+    let _ = fs::remove_file(&result_path);
+
+    let mut remaining_failed: Vec<FailedItemError> = failed_items
+        .iter()
+        .filter(|f| !retry_set.contains(&f.path))
+        .cloned()
+        .collect();
+
+    if let Some(out) = parsed_out {
+        for r in out.removed {
+            if let Some(sz) = path_sizes.get(&r) {
+                *freed_bytes += *sz;
+            }
+            removed_paths.push(r);
+        }
+        remaining_failed.extend(out.failed);
+    } else {
+        for p in fs_paths.into_iter().chain(reg_keys) {
+            remaining_failed.push(FailedItemError {
+                path: p,
+                reason: "Administrator elevation was cancelled or failed".to_string(),
+            });
+        }
+    }
+
+    *failed_items = remaining_failed;
 }

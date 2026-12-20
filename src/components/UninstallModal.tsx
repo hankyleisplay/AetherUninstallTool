@@ -8,6 +8,8 @@ import type {
   InstalledApp,
   UninstallResult,
 } from '../types';
+import { CustomCheckbox } from './CustomCheckbox';
+import { CustomProgress } from './CustomProgress';
 
 interface UninstallModalProps {
   apps: InstalledApp[] | null;
@@ -183,8 +185,7 @@ export function UninstallModal({
                   <span className="option-title">{t.uninstallModal.optSilent}</span>
                   <span className="option-desc">{t.uninstallModal.optSilentDesc}</span>
                 </div>
-                <input
-                  type="checkbox"
+                <CustomCheckbox
                   className="option-checkbox"
                   checked={silent}
                   onChange={(e) => setSilent(e.target.checked)}
@@ -196,8 +197,7 @@ export function UninstallModal({
                   <span className="option-title">{t.uninstallModal.optPurge}</span>
                   <span className="option-desc">{t.uninstallModal.optPurgeDesc}</span>
                 </div>
-                <input
-                  type="checkbox"
+                <CustomCheckbox
                   className="option-checkbox"
                   checked={purgeConfig}
                   onChange={(e) => setPurgeConfig(e.target.checked)}
@@ -209,8 +209,7 @@ export function UninstallModal({
                   <span className="option-title">{t.uninstallModal.optTrash}</span>
                   <span className="option-desc">{t.uninstallModal.optTrashDesc}</span>
                 </div>
-                <input
-                  type="checkbox"
+                <CustomCheckbox
                   className="option-checkbox"
                   checked={preferTrash}
                   onChange={(e) => setPreferTrash(e.target.checked)}
@@ -222,8 +221,7 @@ export function UninstallModal({
                   <span className="option-title">{t.uninstallModal.optBackup}</span>
                   <span className="option-desc">{t.uninstallModal.optBackupDesc}</span>
                 </div>
-                <input
-                  type="checkbox"
+                <CustomCheckbox
                   className="option-checkbox"
                   checked={createBackup}
                   onChange={(e) => setCreateBackup(e.target.checked)}
@@ -240,8 +238,7 @@ export function UninstallModal({
                       {t.uninstallModal.optAutoScanDesc}
                     </span>
                   </div>
-                  <input
-                    type="checkbox"
+                  <CustomCheckbox
                     className="option-checkbox"
                     checked={autoScan}
                     onChange={(e) => setAutoScan(e.target.checked)}
@@ -255,7 +252,7 @@ export function UninstallModal({
         {phase === 'running' && (
           <div className="progress-block">
             <p className="option-title">{t.uninstallModal.progressLabel}</p>
-            <progress aria-label={t.uninstallModal.progressLabel} />
+            <CustomProgress ariaLabel={t.uninstallModal.progressLabel} />
           </div>
         )}
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Info } from 'lucide-react';
+import { FlaskConical, Info, Trash2 } from 'lucide-react';
 import { AppInspector } from './components/AppInspector';
 import { AppTable } from './components/AppTable';
 import { BackupsLogsView } from './components/BackupsLogsView';
@@ -13,7 +13,8 @@ import { UninstallModal } from './components/UninstallModal';
 import { UpdateModal } from './components/UpdateModal';
 import { interpolate, useI18n } from './i18n';
 import { bridge, isTauriRuntime } from './lib/bridge';
-import { sortApps } from './lib/format';
+import { isDemoApp, isSelfApp, sortApps } from './lib/format';
+import { initJellyEffects } from './lib/jelly';
 import { useTheme } from './theme/useTheme';
 import type {
   AppSettings,
@@ -89,11 +90,14 @@ export function App() {
   const [uninstallTargets, setUninstallTargets] = useState<InstalledApp[] | null>(null);
   const [leftoverApp, setLeftoverApp] = useState<InstalledApp | null>(null);
   const [forceRemoveApp, setForceRemoveApp] = useState<InstalledApp | null>(null);
+  const [demoBusy, setDemoBusy] = useState(false);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [announcement, setAnnouncement] = useState('');
   const searchRef = useRef<HTMLInputElement | null>(null);
   const isPreview = !isTauriRuntime();
+
+  useEffect(() => initJellyEffects(), []);
 
   const pushToast = useCallback((text: string, tone: ToastTone = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -113,11 +117,12 @@ export function App() {
     async (includeSystem: boolean, notify = false) => {
       setLoading(true);
       try {
-        const [appList, logList, backupList] = await Promise.all([
+        const [rawAppList, logList, backupList] = await Promise.all([
           bridge.listInstalledApps(includeSystem),
           bridge.listOperationLogs(),
           bridge.listBackups(),
         ]);
+        const appList = rawAppList.filter((a) => !isSelfApp(a));
         setApps(appList);
         setLogs(logList);
         setBackups(backupList);
@@ -127,7 +132,9 @@ export function App() {
         );
         if (notify) {
           pushToast(
-            interpolate(tRef.current.toast.refreshed, { count: appList.length }),
+            interpolate(tRef.current.toast.refreshed, {
+              count: appList.filter((a) => !isDemoApp(a)).length,
+            }),
             'success',
           );
         }
@@ -219,27 +226,37 @@ export function App() {
     };
   }, [loadAll, handleCheckUpdates]);
 
-  const brokenCount = useMemo(
-    () => apps.filter((a) => a.isBroken).length,
+  const realApps = useMemo(
+    () => apps.filter((a) => !isSelfApp(a) && !isDemoApp(a)),
     [apps],
   );
-  const totalBytes = useMemo(
-    () => apps.reduce((sum, a) => sum + a.sizeBytes, 0),
+  const demoApps = useMemo(
+    () => apps.filter((a) => !isSelfApp(a) && isDemoApp(a)),
     [apps],
+  );
+
+  const brokenCount = useMemo(
+    () => realApps.filter((a) => a.isBroken).length,
+    [realApps],
+  );
+  const totalBytes = useMemo(
+    () => realApps.reduce((sum, a) => sum + a.sizeBytes, 0),
+    [realApps],
   );
   const availableSources = useMemo(() => {
     const counts = new Map<AppSource, number>();
-    for (const app of apps) {
+    for (const app of realApps) {
       counts.set(app.source, (counts.get(app.source) ?? 0) + 1);
     }
     return Array.from(counts.entries())
       .map(([source, count]) => ({ source, count }))
       .sort((a, b) => b.count - a.count);
-  }, [apps]);
+  }, [realApps]);
 
   const visibleApps = useMemo(() => {
     const trimmedQuery = query.trim().toLowerCase();
-    const filtered = apps.filter((app) => {
+    const basePool = section === 'demo' ? demoApps : realApps;
+    const filtered = basePool.filter((app) => {
       if (section === 'broken' && !app.isBroken) {
         return false;
       }
@@ -274,7 +291,7 @@ export function App() {
       return true;
     });
     return sortApps(filtered, sortField, sortDirection, locale);
-  }, [apps, section, sourceFilter, quickFilter, query, sortField, sortDirection, locale]);
+  }, [realApps, demoApps, section, sourceFilter, quickFilter, query, sortField, sortDirection, locale]);
 
   // Prioritize visibleApps (largest/top items first) and track in-flight separately from completed
   // so StrictMode remounts or mid-flight filter changes never strand apps without icons.
@@ -368,9 +385,10 @@ export function App() {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
       const modalOpen = Boolean(document.querySelector('dialog[open]'));
+      const onListSection = section === 'apps' || section === 'broken' || section === 'demo';
 
       if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey) {
-        if (!inEditable && !modalOpen && (section === 'apps' || section === 'broken')) {
+        if (!inEditable && !modalOpen && onListSection) {
           event.preventDefault();
           searchRef.current?.focus();
         }
@@ -387,7 +405,7 @@ export function App() {
         (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
         !inEditable &&
         !modalOpen &&
-        (section === 'apps' || section === 'broken') &&
+        onListSection &&
         visibleApps.length > 0
       ) {
         event.preventDefault();
@@ -412,11 +430,13 @@ export function App() {
     const viewLabel =
       section === 'broken'
         ? t.header.brokenTitle
-        : section === 'logs'
-          ? t.header.logsTitle
-          : section === 'settings'
-            ? t.header.settingsTitle
-            : t.header.appsTitle;
+        : section === 'demo'
+          ? t.header.demoTitle
+          : section === 'logs'
+            ? t.header.logsTitle
+            : section === 'settings'
+              ? t.header.settingsTitle
+              : t.header.appsTitle;
     document.title = `${viewLabel} | ${t.appName}`;
   }, [section, t]);
 
@@ -644,7 +664,49 @@ export function App() {
     pushToast(tRef.current.toast.backupDeleted, 'info');
   };
 
-  const showListStage = section === 'apps' || section === 'broken';
+  const handleCreateDemo = async () => {
+    setDemoBusy(true);
+    try {
+      const res = await bridge.createDemoTestApps();
+      pushToast(
+        interpolate(tRef.current.demo.createdToast, { count: res.affectedCount }),
+        'success',
+      );
+      await loadAll(settings.showSystemApps, false);
+    } catch (err) {
+      pushToast(
+        interpolate(tRef.current.toast.actionError, {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+        'error',
+      );
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
+  const handleCleanupDemo = async () => {
+    setDemoBusy(true);
+    try {
+      await bridge.cleanupDemoTestApps();
+      setSelectedIds(new Set());
+      setInspectorOpen(false);
+      setActiveAppId(null);
+      pushToast(tRef.current.demo.clearedToast, 'info');
+      await loadAll(settings.showSystemApps, false);
+    } catch (err) {
+      pushToast(
+        interpolate(tRef.current.toast.actionError, {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+        'error',
+      );
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
+  const showListStage = section === 'apps' || section === 'broken' || section === 'demo';
 
   return (
     <div className="app-shell">
@@ -658,8 +720,9 @@ export function App() {
             setInspectorOpen(false);
           }
         }}
-        totalApps={apps.length}
+        totalApps={realApps.length}
         brokenCount={brokenCount}
+        demoCount={demoApps.length}
         totalBytes={totalBytes}
         platformOs={systemInfo?.os ?? 'linux'}
         platformArch={systemInfo?.arch ?? 'x86_64'}
@@ -711,6 +774,38 @@ export function App() {
           <div
             className={`workspace-content scroller${showListStage ? ' list-mode' : ''}`}
           >
+            {section === 'demo' && (
+              <div className="demo-banner">
+                <div className="demo-banner-copy">
+                  <div className="demo-banner-title">
+                    <FlaskConical size={16} aria-hidden="true" />
+                    <span>{t.demo.bannerTitle}</span>
+                  </div>
+                  <p className="demo-banner-desc">{t.demo.bannerDesc}</p>
+                </div>
+                <div className="demo-banner-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={demoBusy}
+                    onClick={() => void handleCreateDemo()}
+                  >
+                    <FlaskConical size={14} aria-hidden="true" />
+                    <span>{demoBusy ? t.demo.creating : t.demo.createBtn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger-ghost"
+                    disabled={demoBusy || demoApps.length === 0}
+                    onClick={() => void handleCleanupDemo()}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                    <span>{demoBusy ? t.demo.clearing : t.demo.clearBtn}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {showListStage && (
               <AppTable
                 apps={visibleApps}
@@ -738,6 +833,7 @@ export function App() {
                 }}
                 statusMessage={tableStatus}
                 isBrokenView={section === 'broken'}
+                isDemoView={section === 'demo'}
               />
             )}
 

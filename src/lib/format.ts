@@ -170,3 +170,57 @@ export function formatBrokenReason(
   }
   return reason;
 }
+
+function alnumLower(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/** Defense-in-depth self-exclusion so Aether Uninstaller never appears in its own list. */
+export function isSelfApp(app: InstalledApp): boolean {
+  const nameNorm = alnumLower(app.name);
+  if (nameNorm === 'aetheruninstaller' || nameNorm === 'aetheruninstalltool') {
+    return true;
+  }
+  if (app.bundleOrPackageId) {
+    const pkgNorm = alnumLower(app.bundleOrPackageId);
+    if (
+      pkgNorm === 'comhankyleisplayaetheruninstalltool' ||
+      pkgNorm === 'aetheruninstaller' ||
+      pkgNorm === 'aetheruninstalltool'
+    ) {
+      return true;
+    }
+  }
+  if (app.registryKey) {
+    const last = app.registryKey.replace(/\\+$/, '').split('\\').pop() ?? '';
+    const lastNorm = alnumLower(last);
+    if (lastNorm === 'aetheruninstaller' || lastNorm === 'aetheruninstalltool') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Isolates harmless demo/sandbox fixtures into the dedicated Test Sandbox sidebar menu. */
+export function isDemoApp(app: InstalledApp): boolean {
+  if (app.publisher.trim().toLowerCase() === 'aether test lab') {
+    return true;
+  }
+  const hay = [
+    app.id,
+    app.name,
+    app.bundleOrPackageId ?? '',
+    app.registryKey ?? '',
+    app.installLocation ?? '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  return (
+    hay.includes('aethertestdemo') ||
+    hay.includes('aetherbrokendemo') ||
+    hay.includes('aether test demo') ||
+    hay.includes('aether broken path demo') ||
+    hay.includes('aether-test-demo') ||
+    hay.includes('aether-broken-demo')
+  );
+}

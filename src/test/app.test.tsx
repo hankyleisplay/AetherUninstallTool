@@ -132,4 +132,104 @@ describe('AetherUninstallTool UI', () => {
     expect(screen.getByRole('button', { name: '深色' })).toBeInTheDocument();
     expect(await screen.findByRole('button', { name: '立即檢查更新' })).toBeInTheDocument();
   });
+
+  it('isolates demo apps into Test Sandbox, uses custom controls with zero native select/progress/search-cancel, and displays Force Remove failure reasons', async () => {
+    const forceSpy = vi.spyOn(bridge, 'forceRemoveApp').mockResolvedValue({
+      appId: 'win32:obsidian',
+      appName: 'Obsidian',
+      removedPaths: [],
+      failedItems: [
+        {
+          path: 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Obsidian',
+          reason: 'Access is denied',
+        },
+      ],
+      freedBytes: 0,
+      backupId: null,
+      dryRun: false,
+    });
+
+    const { container } = render(
+      <I18nProvider>
+        <App />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Blender').length).toBeGreaterThan(0);
+    });
+
+    // Demo apps MUST NOT appear in Applications list
+    const mainList = screen.getByRole('list');
+    expect(within(mainList).queryByText('Aether Test Demo')).not.toBeInTheDocument();
+    expect(within(mainList).queryByText('Aether Broken Path Demo')).not.toBeInTheDocument();
+
+    // Search box uses type="text" role="searchbox" and shows exactly ONE clear button
+    const search = screen.getByRole('searchbox', { name: '搜尋應用程式' });
+    expect(search).toHaveAttribute('type', 'text');
+    fireEvent.change(search, { target: { value: 'Obsidian' } });
+    expect(container.querySelectorAll('.search-clear-btn').length).toBe(1);
+    fireEvent.click(screen.getByRole('button', { name: '清除搜尋' }));
+
+    // Broken Entries excludes Aether Broken Path Demo
+    const brokenNavBtn = screen
+      .getAllByRole('button', { name: /失效項目/ })
+      .find((el) => el.classList.contains('nav-item'));
+    fireEvent.click(brokenNavBtn!);
+    expect(within(screen.getByRole('list')).queryByText('Aether Broken Path Demo')).not.toBeInTheDocument();
+
+    // Test Sandbox shows both demo apps, clears cleanly, and recreates them
+    const demoNavBtn = screen
+      .getAllByRole('button', { name: /測試沙盒/ })
+      .find((el) => el.classList.contains('nav-item'));
+    expect(demoNavBtn).toBeTruthy();
+    fireEvent.click(demoNavBtn!);
+    await waitFor(() => {
+      expect(within(screen.getByRole('list')).getByText('Aether Test Demo')).toBeInTheDocument();
+      expect(within(screen.getByRole('list')).getByText('Aether Broken Path Demo')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '清除所有樣本' }));
+    await waitFor(() => {
+      expect(screen.getByText('目前沒有測試樣本')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: '建立測試樣本' }));
+    await waitFor(() => {
+      expect(within(screen.getByRole('list')).getByText('Aether Test Demo')).toBeInTheDocument();
+    });
+
+    // Logs & Backups uses custom combobox/listbox with zero native <select> elements
+    fireEvent.click(screen.getByRole('button', { name: /日誌與備份/ }));
+    expect(container.querySelector('select')).toBeNull();
+    const combo = screen.getByRole('combobox', { name: '篩選狀態' });
+    fireEvent.click(combo);
+    expect(screen.getByRole('listbox')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('option', { name: '成功' }));
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+
+    // Settings uses custom switches with zero native <progress> or raw unstyled checkboxes
+    fireEvent.click(screen.getByRole('button', { name: /偏好設定/ }));
+    const switches = container.querySelectorAll('input.aether-switch[role="switch"]');
+    expect(switches.length).toBeGreaterThanOrEqual(6);
+
+    // Force Remove displays failure reason and keeps app when 0 items were removed
+    fireEvent.click(screen.getByRole('button', { name: /已安裝程式/ }));
+    await waitFor(() => {
+      expect(within(screen.getByRole('list')).getByText('Obsidian')).toBeInTheDocument();
+    });
+    fireEvent.click(within(screen.getByRole('list')).getByText('Obsidian'));
+    const inspector = container.querySelector('aside.inspector-drawer') as HTMLElement;
+    fireEvent.click(within(inspector).getByRole('button', { name: '強制移除與清理' }));
+    await waitFor(() => {
+      expect(screen.getByText(/強制移除 — Obsidian/)).toBeInTheDocument();
+    });
+    expect(container.querySelector('progress')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '確認強制移除' }));
+    await waitFor(() => {
+      expect(forceSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('Access is denied')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: '關閉' })[0]);
+    expect(within(screen.getByRole('list')).getByText('Obsidian')).toBeInTheDocument();
+  });
 });

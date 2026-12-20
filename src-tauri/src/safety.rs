@@ -239,6 +239,19 @@ pub fn validate_registry_key(key: &str) -> Result<(), AppError> {
     if trimmed.is_empty() {
         return Err(AppError::ProtectedPath("empty registry key".to_string()));
     }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(AppError::ProtectedPath(format!(
+            "control characters are forbidden in registry key: {key}"
+        )));
+    }
+    if trimmed.contains("\\\\")
+        || trimmed.split('\\').any(|segment| segment.trim().is_empty() || segment == "..")
+    {
+        return Err(AppError::ProtectedPath(format!(
+            "invalid registry key path: {key}"
+        )));
+    }
+
     let upper = trimmed.to_ascii_uppercase();
     let allowed_roots = [
         "HKCU\\",
@@ -259,10 +272,29 @@ pub fn validate_registry_key(key: &str) -> Result<(), AppError> {
         )));
     }
 
-    // Normalize hive prefix for deny-list checks
+    // Normalize hive prefix for allow/deny checks
     let normalized = upper
         .replacen("HKEY_CURRENT_USER\\", "HKCU\\", 1)
         .replacen("HKEY_LOCAL_MACHINE\\", "HKLM\\", 1);
+
+    // Explicitly allow leaf application keys under Uninstall roots, while blocking the root itself.
+    const ALLOWED_UNINSTALL_ROOTS: &[&str] = &[
+        "HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\UNINSTALL",
+        "HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\UNINSTALL",
+        "HKLM\\SOFTWARE\\WOW6432NODE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\UNINSTALL",
+    ];
+    for root in ALLOWED_UNINSTALL_ROOTS {
+        if normalized == *root {
+            return Err(AppError::ProtectedPath(format!(
+                "protected uninstall root key: {key}"
+            )));
+        }
+        if let Some(leaf) = normalized.strip_prefix(&format!("{root}\\")) {
+            if !leaf.trim().is_empty() {
+                return Ok(());
+            }
+        }
+    }
 
     let denied_roots = [
         "HKLM\\SYSTEM",
@@ -395,7 +427,12 @@ pub fn create_backup_snapshot(
                 let reg_path = snapshot_dir.join(&reg_rel);
                 if validate_registry_key(&item.path).is_ok() {
                     let reg_str = reg_path.to_string_lossy();
-                    let status = std::process::Command::new("reg")
+                    let mut cmd = std::process::Command::new("reg");
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    let status = cmd
                         .args(["export", &item.path, reg_str.as_ref(), "/y"])
                         .status();
                     if matches!(status, Ok(s) if s.success()) {
@@ -460,19 +497,35 @@ pub fn create_backup_snapshot(
         let rel = format!("payload/{idx}_{file_name}");
         let dst = snapshot_dir.join(&rel);
 
-        let copied_size = if src.is_dir() {
-            copy_dir_recursive(src, &dst)?
+        let copy_res = if src.is_dir() {
+            copy_dir_recursive(src, &dst)
         } else {
-            fs::copy(src, &dst)?
+            fs::copy(src, &dst).map_err(AppError::from)
         };
-        total_size += copied_size;
-        records.push(BackupItemRecord {
-            original_path: item.path.clone(),
-            stored_rel_path: Some(rel),
-            kind: item.kind.clone(),
-            size_bytes: copied_size,
-            metadata_only: false,
-        });
+        match copy_res {
+            Ok(copied_size) => {
+                total_size += copied_size;
+                records.push(BackupItemRecord {
+                    original_path: item.path.clone(),
+                    stored_rel_path: Some(rel),
+                    kind: item.kind.clone(),
+                    size_bytes: copied_size,
+                    metadata_only: false,
+                });
+            }
+            Err(_) => {
+                // Locked or restricted files shouldn't abort force removal — record metadata only.
+                let _ = fs::remove_dir_all(&dst);
+                let _ = fs::remove_file(&dst);
+                records.push(BackupItemRecord {
+                    original_path: item.path.clone(),
+                    stored_rel_path: None,
+                    kind: item.kind.clone(),
+                    size_bytes: size,
+                    metadata_only: true,
+                });
+            }
+        }
     }
 
     let record = BackupRecord {
@@ -545,7 +598,12 @@ pub fn restore_backup_snapshot(
             #[cfg(target_os = "windows")]
             {
                 let stored_str = stored_path.to_string_lossy();
-                let status = std::process::Command::new("reg")
+                let mut cmd = std::process::Command::new("reg");
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let status = cmd
                     .args(["import", stored_str.as_ref()])
                     .status();
                 match status {
@@ -666,12 +724,54 @@ mod tests {
 
     #[test]
     fn validates_registry_keys_safely() {
+        // Regular vendor keys and uninstall leaf keys are allowed
         assert!(validate_registry_key("HKCU\\SOFTWARE\\AcmeCorp\\Editor").is_ok());
         assert!(validate_registry_key("HKLM\\SOFTWARE\\AcmeCorp").is_ok());
+        assert!(
+            validate_registry_key("HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Google Chrome")
+                .is_ok()
+        );
+        assert!(
+            validate_registry_key(
+                "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{44E83376-CE68-45EB-9B3C-1234567890AB}"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_registry_key("HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AetherTestDemo")
+                .is_ok()
+        );
+        assert!(
+            validate_registry_key("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\7-Zip")
+                .is_ok()
+        );
+
+        // Uninstall container roots and core OS registry trees MUST be blocked
+        assert!(
+            validate_registry_key("HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall")
+                .is_err()
+        );
+        assert!(
+            validate_registry_key(
+                "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_registry_key("HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall")
+                .is_err()
+        );
+        assert!(
+            validate_registry_key("HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run")
+                .is_err()
+        );
         assert!(validate_registry_key("HKLM\\SYSTEM\\CurrentControlSet").is_err());
         assert!(validate_registry_key("HKLM\\SOFTWARE\\Microsoft\\Windows").is_err());
         assert!(validate_registry_key("HKCU\\SOFTWARE").is_err());
         assert!(validate_registry_key("INVALID\\SOFTWARE\\App").is_err());
+        assert!(validate_registry_key("HKCU\\SOFTWARE\\\\App").is_err());
+        assert!(validate_registry_key("HKCU\\SOFTWARE\\..\\App").is_err());
+        assert!(validate_registry_key("HKCU\\SOFTWARE\\App\nBad").is_err());
     }
 
     #[test]

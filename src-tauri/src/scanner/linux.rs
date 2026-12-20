@@ -12,7 +12,7 @@ use crate::models::{
 use crate::safety::{compute_path_size, delete_path_safely};
 use crate::scanner::home_dir;
 use crate::scanner::parsers::{
-    parse_desktop_entry, parse_dpkg_owner_batch, parse_dpkg_query_output,
+    is_self_app, parse_desktop_entry, parse_dpkg_owner_batch, parse_dpkg_query_output,
     parse_flatpak_list_output, parse_snap_list_output, strip_desktop_exec_codes,
 };
 
@@ -75,6 +75,9 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
     let mut apps = Vec::new();
     let mut seen_ids = HashSet::new();
     let dpkg_map = load_dpkg_map();
+    let current_exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
     // 1. Flatpak apps
     if command_exists("flatpak") {
@@ -88,6 +91,9 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
         {
             if out.status.success() {
                 for rec in parse_flatpak_list_output(&String::from_utf8_lossy(&out.stdout)) {
+                    if is_self_app(&rec.name, Some(&rec.app_id), None, None, current_exe_dir.as_deref()) {
+                        continue;
+                    }
                     let id = format!("flatpak:{}", rec.app_id);
                     if !seen_ids.insert(id.clone()) {
                         continue;
@@ -125,6 +131,15 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
         if let Ok(out) = Command::new("snap").args(["list"]).output() {
             if out.status.success() {
                 for rec in parse_snap_list_output(&String::from_utf8_lossy(&out.stdout)) {
+                    if is_self_app(
+                        &rec.name,
+                        Some(&rec.name),
+                        Some(&format!("/snap/{}", rec.name)),
+                        None,
+                        current_exe_dir.as_deref(),
+                    ) {
+                        continue;
+                    }
                     let id = format!("snap:{}", rec.name);
                     if !seen_ids.insert(id.clone()) {
                         continue;
@@ -288,6 +303,24 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
         if !seen_ids.insert(id.clone()) {
             continue;
         }
+        let install_loc = target_bin.and_then(|b| {
+            if b.contains('/') {
+                Path::new(&b)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+            } else {
+                None
+            }
+        });
+        if is_self_app(
+            &meta.name,
+            pkg_id.as_deref(),
+            install_loc.as_deref(),
+            None,
+            current_exe_dir.as_deref(),
+        ) {
+            continue;
+        }
         let icon_source = meta.icon.clone().or_else(|| pkg_id.clone());
         apps.push(InstalledApp {
             id,
@@ -297,15 +330,7 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
             install_date: None,
             size_bytes,
             source,
-            install_location: target_bin.and_then(|b| {
-                if b.contains('/') {
-                    Path::new(&b)
-                        .parent()
-                        .map(|p| p.to_string_lossy().to_string())
-                } else {
-                    None
-                }
-            }),
+            install_location: install_loc,
             uninstall_command: uninstall_cmd,
             quiet_uninstall_command: quiet_cmd,
             registry_key: None,
@@ -341,6 +366,10 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
                     .and_then(|s| s.to_str())
                     .unwrap_or("AppImage")
                     .to_string();
+                let path_str = path.to_string_lossy().to_string();
+                if is_self_app(&name, None, Some(&path_str), None, current_exe_dir.as_deref()) {
+                    continue;
+                }
                 let size_bytes = compute_path_size(&path);
                 apps.push(InstalledApp {
                     id,
@@ -350,7 +379,7 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
                     install_date: None,
                     size_bytes,
                     source: AppSource::AppImage,
-                    install_location: Some(path.to_string_lossy().to_string()),
+                    install_location: Some(path_str),
                     uninstall_command: None,
                     quiet_uninstall_command: None,
                     registry_key: None,
@@ -370,6 +399,9 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
     if include_system || apps.is_empty() {
         for rec in dpkg_map.values() {
             if !include_system && (rec.priority == "required" || rec.priority == "important") {
+                continue;
+            }
+            if is_self_app(&rec.package, Some(&rec.package), None, None, current_exe_dir.as_deref()) {
                 continue;
             }
             let id = format!("deb:{}", rec.package);

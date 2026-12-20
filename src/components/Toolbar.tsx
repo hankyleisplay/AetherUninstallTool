@@ -55,13 +55,15 @@ export function Toolbar({
   const heading =
     section === 'broken'
       ? { title: t.header.brokenTitle, subtitle: t.header.brokenSubtitle }
-      : section === 'logs'
-        ? { title: t.header.logsTitle, subtitle: t.header.logsSubtitle }
-        : section === 'settings'
-          ? { title: t.header.settingsTitle, subtitle: t.header.settingsSubtitle }
-          : { title: t.header.appsTitle, subtitle: t.header.appsSubtitle };
+      : section === 'demo'
+        ? { title: t.header.demoTitle, subtitle: t.header.demoSubtitle }
+        : section === 'logs'
+          ? { title: t.header.logsTitle, subtitle: t.header.logsSubtitle }
+          : section === 'settings'
+            ? { title: t.header.settingsTitle, subtitle: t.header.settingsSubtitle }
+            : { title: t.header.appsTitle, subtitle: t.header.appsSubtitle };
 
-  const showFilterRow = section === 'apps' || section === 'broken';
+  const showFilterRow = section === 'apps' || section === 'broken' || section === 'demo';
 
   return (
     <>
@@ -128,7 +130,10 @@ export function Toolbar({
               <input
                 ref={searchRef}
                 id={searchId}
-                type="search"
+                type="text"
+                role="searchbox"
+                autoComplete="off"
+                spellCheck={false}
                 className="search-input"
                 placeholder={t.toolbar.searchPlaceholder}
                 value={query}

@@ -11,6 +11,7 @@ import { interpolate, useI18n } from '../i18n';
 import { bridge } from '../lib/bridge';
 import { formatBytes } from '../lib/format';
 import type { UpdateDownloadProgress, UpdateInfo } from '../types';
+import { CustomProgress } from './CustomProgress';
 
 interface UpdateModalProps {
   open: boolean;
@@ -177,8 +178,8 @@ export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
         {phase === 'working' && (
           <div className="progress-block">
             <p className="option-title">{progressLabel}</p>
-            <progress
-              aria-label={progressLabel}
+            <CustomProgress
+              ariaLabel={progressLabel}
               value={progress?.percent != null ? Math.round(progress.percent) : undefined}
               max={100}
             />

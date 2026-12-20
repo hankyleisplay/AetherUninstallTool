@@ -10,7 +10,7 @@ use crate::models::{
     UninstallOptions, UninstallResult,
 };
 use crate::safety::delete_path_safely;
-use crate::scanner::parsers::parse_info_plist_bytes;
+use crate::scanner::parsers::{is_self_app, parse_info_plist_bytes};
 use crate::scanner::{dir_size_bounded, home_dir};
 
 fn list_brew_casks() -> HashSet<String> {
@@ -68,6 +68,9 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
     let mut apps = Vec::new();
     let mut seen = HashSet::new();
     let casks = list_brew_casks();
+    let current_exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
     let mut roots = vec![
         PathBuf::from("/Applications"),
@@ -111,6 +114,17 @@ pub fn list_apps(include_system: bool) -> Result<Vec<InstalledApp>, AppError> {
                     None,
                 ),
             };
+
+            let path_str = path.to_string_lossy();
+            if is_self_app(
+                &name,
+                bundle_id.as_deref(),
+                Some(path_str.as_ref()),
+                None,
+                current_exe_dir.as_deref(),
+            ) {
+                continue;
+            }
 
             let is_system = bundle_id
                 .as_deref()

@@ -1410,6 +1410,67 @@ pub fn parse_snap_list_output(output: &str) -> Vec<SnapRecord> {
     records
 }
 
+fn alnum_lower(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn norm_dir_for_cmp(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+/// Returns true when the scanned application entry refers to Aether Uninstaller itself.
+pub fn is_self_app(
+    name: &str,
+    bundle_or_package_id: Option<&str>,
+    install_location: Option<&str>,
+    registry_key: Option<&str>,
+    current_exe_dir: Option<&Path>,
+) -> bool {
+    let name_norm = alnum_lower(name);
+    if matches!(name_norm.as_str(), "aetheruninstaller" | "aetheruninstalltool") {
+        return true;
+    }
+
+    if let Some(pkg) = bundle_or_package_id {
+        let pkg_norm = alnum_lower(pkg);
+        if matches!(
+            pkg_norm.as_str(),
+            "comhankyleisplayaetheruninstalltool" | "aetheruninstaller" | "aetheruninstalltool"
+        ) {
+            return true;
+        }
+    }
+
+    if let Some(reg) = registry_key {
+        if let Some(last) = reg.trim_end_matches('\\').rsplit('\\').next() {
+            let last_norm = alnum_lower(last);
+            if matches!(last_norm.as_str(), "aetheruninstaller" | "aetheruninstalltool") {
+                return true;
+            }
+        }
+    }
+
+    if let (Some(loc), Some(exe_dir)) = (install_location, current_exe_dir) {
+        let loc_norm = norm_dir_for_cmp(loc);
+        let exe_norm = norm_dir_for_cmp(&exe_dir.to_string_lossy());
+        if !loc_norm.is_empty()
+            && !exe_norm.is_empty()
+            && (exe_norm == loc_norm || exe_norm.starts_with(&format!("{loc_norm}/")))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1755,5 +1816,52 @@ Exec=/opt/wrong-action/bin
             Some(&rel_dir.path().to_string_lossy()),
         );
         assert_eq!(PathBuf::from(resolved), uninst_exe);
+    }
+
+    #[test]
+    fn identifies_self_app_and_keeps_other_apps() {
+        let exe_dir = Path::new("/opt/Aether Uninstaller");
+        assert!(is_self_app("Aether Uninstaller", None, None, None, Some(exe_dir)));
+        assert!(is_self_app("AetherUninstallTool", None, None, None, None));
+        assert!(is_self_app(
+            "Uninstaller Utility",
+            Some("com.hankyleisplay.aetheruninstalltool"),
+            None,
+            None,
+            None
+        ));
+        assert!(is_self_app(
+            "Some App",
+            Some("aether-uninstaller"),
+            None,
+            None,
+            None
+        ));
+        assert!(is_self_app(
+            "Custom Label",
+            None,
+            None,
+            Some(r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Aether Uninstaller"),
+            None
+        ));
+        assert!(is_self_app(
+            "Custom Label",
+            None,
+            Some("/opt/Aether Uninstaller"),
+            None,
+            Some(exe_dir)
+        ));
+        assert!(is_self_app(
+            "Custom Bundle",
+            None,
+            Some("/Applications/Aether Uninstaller.app"),
+            None,
+            Some(Path::new("/Applications/Aether Uninstaller.app/Contents/MacOS"))
+        ));
+
+        // Unrelated and demo apps MUST NOT be excluded as self
+        assert!(!is_self_app("Aether Test Demo", Some("AetherTestDemo"), None, None, Some(exe_dir)));
+        assert!(!is_self_app("Aether Broken Path Demo", Some("AetherBrokenDemo"), None, None, Some(exe_dir)));
+        assert!(!is_self_app("Google Chrome", Some("com.google.Chrome"), Some("/opt/google/chrome"), None, Some(exe_dir)));
     }
 }

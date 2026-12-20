@@ -9,6 +9,8 @@ import type {
   InstalledApp,
   LeftoverItem,
 } from '../types';
+import { CustomCheckbox } from './CustomCheckbox';
+import { CustomProgress } from './CustomProgress';
 
 interface ForceRemoveModalProps {
   app: InstalledApp | null;
@@ -104,7 +106,7 @@ export function ForceRemoveModal({
         dryRun: settings.dryRunMode,
       });
       setResult(res);
-      if (!res.dryRun) {
+      if (!res.dryRun && res.removedPaths.length > 0) {
         onRemoved(app.id);
       }
     } catch (err) {
@@ -169,32 +171,58 @@ export function ForceRemoveModal({
         )}
 
         {result ? (
-          <div
-            className={`callout ${result.failedItems.length === 0 ? (result.dryRun ? 'caution' : 'safe') : 'danger'}`}
-          >
-            <CheckCircle2 size={16} aria-hidden="true" />
-            <div>
-              <div>
-                {result.dryRun
-                  ? interpolate(t.forceModal.resultDryRun, {
-                      removed: result.removedPaths.length,
-                      size: formatBytes(result.freedBytes),
-                    })
-                  : interpolate(t.forceModal.resultOk, {
-                      removed: result.removedPaths.length,
-                      fail: result.failedItems.length,
-                      size: formatBytes(result.freedBytes),
-                    })}
-              </div>
-              {result.backupId && (
-                <div className="mono" style={{ marginTop: 4, fontSize: 11.5 }}>
-                  {interpolate(t.leftoverModal.backupCreated, {
-                    id: result.backupId,
-                  })}
-                </div>
+          <>
+            <div
+              className={`callout ${result.failedItems.length === 0 ? (result.dryRun ? 'caution' : 'safe') : 'danger'}`}
+            >
+              {result.failedItems.length === 0 ? (
+                <CheckCircle2 size={16} aria-hidden="true" />
+              ) : result.removedPaths.length === 0 ? (
+                <XCircle size={16} aria-hidden="true" />
+              ) : (
+                <AlertTriangle size={16} aria-hidden="true" />
               )}
+              <div>
+                <div>
+                  {result.dryRun
+                    ? interpolate(t.forceModal.resultDryRun, {
+                        removed: result.removedPaths.length,
+                        size: formatBytes(result.freedBytes),
+                      })
+                    : interpolate(t.forceModal.resultOk, {
+                        removed: result.removedPaths.length,
+                        fail: result.failedItems.length,
+                        size: formatBytes(result.freedBytes),
+                      })}
+                </div>
+                {result.backupId && (
+                  <div className="mono" style={{ marginTop: 4, fontSize: 11.5 }}>
+                    {interpolate(t.leftoverModal.backupCreated, {
+                      id: result.backupId,
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
+
+            {result.failedItems.length > 0 && (
+              <div className="result-list">
+                {result.failedItems.map((fail) => (
+                  <div key={`${fail.path}-${fail.reason}`} className="result-row">
+                    <div style={{ minWidth: 0 }}>
+                      <div className="mono" style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}>
+                        {fail.path}
+                      </div>
+                      <div className="app-sub" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+                        {fail.reason}
+                      </div>
+                    </div>
+                    <span className="badge badge-danger">{t.logs.statuses.failed}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
         ) : (
           <>
             <section>
@@ -238,14 +266,13 @@ export function ForceRemoveModal({
                     })}
               </h2>
               {scanning ? (
-                <progress style={{ width: '100%' }} />
+                <CustomProgress ariaLabel={t.forceModal.scanningLeftovers} />
               ) : (
                 leftovers.length > 0 && (
                   <div className="leftover-group">
                     {leftovers.map((item) => (
                       <label key={item.id} className="leftover-row">
-                        <input
-                          type="checkbox"
+                        <CustomCheckbox
                           className="option-checkbox"
                           checked={checkedIds.has(item.id)}
                           onChange={() =>
@@ -284,8 +311,7 @@ export function ForceRemoveModal({
             <div className="option-list">
               <label className="option-row">
                 <span className="option-title">{t.forceModal.backupToggle}</span>
-                <input
-                  type="checkbox"
+                <CustomCheckbox
                   className="option-checkbox"
                   checked={createBackup}
                   onChange={(e) => setCreateBackup(e.target.checked)}
@@ -293,8 +319,7 @@ export function ForceRemoveModal({
               </label>
               <label className="option-row">
                 <span className="option-title">{t.forceModal.trashToggle}</span>
-                <input
-                  type="checkbox"
+                <CustomCheckbox
                   className="option-checkbox"
                   checked={preferTrash}
                   onChange={(e) => setPreferTrash(e.target.checked)}

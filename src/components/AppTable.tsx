@@ -9,6 +9,7 @@ import {
 } from '../lib/format';
 import type { InstalledApp, SortDirection, SortField } from '../types';
 import { AppIcon } from './AppIcon';
+import { CustomCheckbox } from './CustomCheckbox';
 
 interface AppTableProps {
   apps: InstalledApp[];
@@ -26,6 +27,7 @@ interface AppTableProps {
   onActivateRow: (app: InstalledApp) => void;
   statusMessage: string;
   isBrokenView: boolean;
+  isDemoView?: boolean;
 }
 
 export function AppTable({
@@ -44,6 +46,7 @@ export function AppTable({
   onActivateRow,
   statusMessage,
   isBrokenView,
+  isDemoView = false,
 }: AppTableProps) {
   const { t } = useI18n();
 
@@ -72,8 +75,20 @@ export function AppTable({
   if (apps.length === 0) {
     return (
       <div className="empty-state">
-        <h2>{isBrokenView ? t.table.emptyBrokenTitle : t.table.emptyTitle}</h2>
-        <p>{isBrokenView ? t.table.emptyBrokenDesc : t.table.emptyDesc}</p>
+        <h2>
+          {isDemoView
+            ? t.demo.emptyTitle
+            : isBrokenView
+              ? t.table.emptyBrokenTitle
+              : t.table.emptyTitle}
+        </h2>
+        <p>
+          {isDemoView
+            ? t.demo.emptyDesc
+            : isBrokenView
+              ? t.table.emptyBrokenDesc
+              : t.table.emptyDesc}
+        </p>
       </div>
     );
   }
@@ -81,7 +96,13 @@ export function AppTable({
   return (
     <section
       className="app-list-wrap"
-      aria-label={isBrokenView ? t.header.brokenTitle : t.table.caption}
+      aria-label={
+        isDemoView
+          ? t.header.demoTitle
+          : isBrokenView
+            ? t.header.brokenTitle
+            : t.table.caption
+      }
     >
       <p role="status" className="visually-hidden">
         {statusMessage}
@@ -90,16 +111,12 @@ export function AppTable({
       <div className="app-list-header">
         <div className="list-header-left">
           {showBatchControls && (
-            <input
-              type="checkbox"
+            <CustomCheckbox
+              size="sm"
               className="row-check"
-              aria-label={t.table.selectAll}
+              ariaLabel={t.table.selectAll}
               checked={allSelected}
-              ref={(el) => {
-                if (el) {
-                  el.indeterminate = someSelected;
-                }
-              }}
+              indeterminate={someSelected}
               onChange={onToggleSelectAll}
             />
           )}
@@ -177,11 +194,11 @@ export function AppTable({
                 onClick={(e) => e.stopPropagation()}
                 onKeyDown={(e) => e.stopPropagation()}
               >
-                <input
-                  type="checkbox"
+                <CustomCheckbox
+                  size="sm"
                   className="row-check"
                   checked={isChecked}
-                  aria-label={interpolate(t.table.selectRow, {
+                  ariaLabel={interpolate(t.table.selectRow, {
                     name: app.name,
                   })}
                   onChange={() => onToggleSelect(app.id)}

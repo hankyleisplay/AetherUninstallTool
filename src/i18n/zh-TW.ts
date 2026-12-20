@@ -7,6 +7,7 @@ export const zhTW = {
     workspace: '工作區',
     apps: '已安裝程式',
     broken: '失效項目',
+    demo: '測試沙盒',
     logs: '日誌與備份',
     settings: '偏好設定',
     sources: '來源篩選',
@@ -24,6 +25,8 @@ export const zhTW = {
     appsSubtitle: '瀏覽、搜尋、批次解除安裝並徹底掃描殘留資料。',
     brokenTitle: '失效與孤立項目',
     brokenSubtitle: '清理已遺失主程式或解除安裝程式的失效捷徑與登錄項目。',
+    demoTitle: '測試沙盒（Demo 樣本）',
+    demoSubtitle: '獨立隔離的模擬測試程式，不會與真實已安裝軟體混淆，可放心測試解除安裝、殘留掃描、強制移除與備份還原。',
     logsTitle: '操作日誌與安全備份',
     logsSubtitle: '檢視每次移除紀錄，並隨時還原已備份的設定檔與殘留資料。',
     settingsTitle: '偏好設定與安全防護',
@@ -216,6 +219,7 @@ export const zhTW = {
   logs: {
     tabLogs: '操作日誌',
     tabBackups: '安全備份',
+    filterLabel: '篩選狀態',
     filterAll: '全部狀態',
     exportJson: '匯出 JSON',
     clearLogs: '清除日誌',
@@ -292,6 +296,18 @@ export const zhTW = {
     brokenCleaned: '已清理 {count} 個失效項目',
     openFolderError: '無法開啟目錄：{error}',
     actionError: '操作失敗：{error}',
+  },
+  demo: {
+    bannerTitle: '隔離式測試沙盒',
+    bannerDesc: '這裡建立的測試樣本僅位於使用者目錄（HKCU / AppData / ~/.local），不會影響任何真實軟體，也不會出現在「已安裝程式」或「失效項目」清單中。',
+    createBtn: '建立測試樣本',
+    creating: '建立中...',
+    clearBtn: '清除所有樣本',
+    clearing: '清除中...',
+    emptyTitle: '目前沒有測試樣本',
+    emptyDesc: '點擊上方「建立測試樣本」即可產生 2 個安全無害的模擬應用程式（含正常解除安裝與失效路徑），放心測試各項功能。',
+    createdToast: '已建立 {count} 個沙盒測試樣本',
+    clearedToast: '已清除沙盒測試樣本',
   },
 };
 

@@ -4,6 +4,8 @@ import {
   formatAppSubtitle,
   formatBytes,
   getAppInitials,
+  isDemoApp,
+  isSelfApp,
   sortApps,
 } from '../lib/format';
 import type { InstalledApp } from '../types';
@@ -63,5 +65,26 @@ describe('format helpers', () => {
     expect(calcRelativeSizePercent(1, 1000)).toBe(3);
     expect(calcRelativeSizePercent(0, 1000)).toBe(0);
     expect(calcRelativeSizePercent(100, 0)).toBe(0);
+  });
+
+  it('detects self app and isolates demo sandbox apps cleanly', () => {
+    expect(isSelfApp(sample('1', 'Aether Uninstaller', 100))).toBe(true);
+    expect(isSelfApp(sample('2', 'AetherUninstallTool', 100))).toBe(true);
+    expect(
+      isSelfApp({
+        ...sample('3', 'Other', 100),
+        bundleOrPackageId: 'com.hankyleisplay.aetheruninstalltool',
+      }),
+    ).toBe(true);
+    expect(isSelfApp(sample('4', 'Aether Test Demo', 100))).toBe(false);
+
+    expect(
+      isDemoApp({
+        ...sample('5', 'Custom Fixture', 100),
+        publisher: 'Aether Test Lab',
+      }),
+    ).toBe(true);
+    expect(isDemoApp(sample('6', 'Aether Broken Path Demo', 100))).toBe(true);
+    expect(isDemoApp(sample('7', 'Google Chrome', 100))).toBe(false);
   });
 });

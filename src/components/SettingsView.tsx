@@ -1,6 +1,7 @@
 import { Download, Monitor, Moon, RefreshCw, Sun } from 'lucide-react';
 import { interpolate, useI18n } from '../i18n';
 import type { AppSettings, Locale, SystemInfo, ThemeMode, UpdateInfo } from '../types';
+import { CustomSwitch } from './CustomSwitch';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -156,9 +157,7 @@ export function SettingsView({
                 {t.settings.autoCheckUpdatesDesc}
               </span>
             </div>
-            <input
-              type="checkbox"
-              className="option-checkbox"
+            <CustomSwitch
               checked={settings.autoCheckUpdates}
               onChange={() => toggle('autoCheckUpdates')}
             />
@@ -205,9 +204,7 @@ export function SettingsView({
                   <span className="option-title">{label}</span>
                   <span className="option-desc">{desc}</span>
                 </div>
-                <input
-                  type="checkbox"
-                  className="option-checkbox"
+                <CustomSwitch
                   checked={settings[key]}
                   onChange={() => toggle(key)}
                 />

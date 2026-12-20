@@ -10,6 +10,8 @@ import type {
   LeftoverItem,
   RiskLevel,
 } from '../types';
+import { CustomCheckbox } from './CustomCheckbox';
+import { CustomProgress } from './CustomProgress';
 
 interface LeftoverModalProps {
   app: InstalledApp | null;
@@ -208,7 +210,7 @@ export function LeftoverModal({
         {scanning && (
           <div className="progress-block">
             <p className="option-title">{t.leftoverModal.scanning}</p>
-            <progress aria-label={t.leftoverModal.scanning} />
+            <CustomProgress ariaLabel={t.leftoverModal.scanning} />
           </div>
         )}
 
@@ -318,8 +320,7 @@ export function LeftoverModal({
                   </div>
                   {group.map((item) => (
                     <label key={item.id} className="leftover-row">
-                      <input
-                        type="checkbox"
+                      <CustomCheckbox
                         className="option-checkbox"
                         checked={checkedIds.has(item.id)}
                         onChange={() => toggleItem(item.id)}
@@ -343,8 +344,7 @@ export function LeftoverModal({
             <div className="option-list">
               <label className="option-row">
                 <span className="option-title">{t.leftoverModal.trashToggle}</span>
-                <input
-                  type="checkbox"
+                <CustomCheckbox
                   className="option-checkbox"
                   checked={preferTrash}
                   onChange={(e) => setPreferTrash(e.target.checked)}
@@ -352,8 +352,7 @@ export function LeftoverModal({
               </label>
               <label className="option-row">
                 <span className="option-title">{t.leftoverModal.backupToggle}</span>
-                <input
-                  type="checkbox"
+                <CustomCheckbox
                   className="option-checkbox"
                   checked={createBackup}
                   onChange={(e) => setCreateBackup(e.target.checked)}

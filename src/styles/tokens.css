@@ -279,6 +279,16 @@
     font: inherit;
     color: inherit;
   }
+
+  /* Prevent Chromium / Edge WebView2 from rendering a second native clear X inside search boxes */
+  input::-webkit-search-decoration,
+  input::-webkit-search-cancel-button,
+  input::-webkit-search-results-button,
+  input::-webkit-search-results-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+    display: none;
+  }
 }
 
 @layer base {
@@ -289,7 +299,8 @@
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     accent-color: var(--accent);
-    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
@@ -300,6 +311,25 @@
     block-size: 100%;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
+  }
+
+  .sidebar,
+  .workspace-header,
+  .app-card,
+  button {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .path-box,
+  .mono,
+  .leftover-path,
+  .release-notes,
+  .record-detail,
+  input,
+  textarea {
+    user-select: text;
+    -webkit-user-select: text;
   }
 
   html,
@@ -357,27 +387,48 @@
     outline-offset: 2px;
   }
 
-  @supports not (scrollbar-color: auto) {
-    html,
-    .scroller {
-      scrollbar-width: auto;
-    }
+  html,
+  .scroller,
+  .sidebar,
+  .inspector-inner,
+  .modal-body,
+  .result-list,
+  .release-notes {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
 
+  @supports not (scrollbar-width: thin) {
     html::-webkit-scrollbar,
-    .scroller::-webkit-scrollbar {
+    .scroller::-webkit-scrollbar,
+    .sidebar::-webkit-scrollbar,
+    .inspector-inner::-webkit-scrollbar,
+    .modal-body::-webkit-scrollbar,
+    .result-list::-webkit-scrollbar,
+    .release-notes::-webkit-scrollbar {
       inline-size: 8px;
       block-size: 8px;
     }
 
     html::-webkit-scrollbar-thumb,
-    .scroller::-webkit-scrollbar-thumb {
+    .scroller::-webkit-scrollbar-thumb,
+    .sidebar::-webkit-scrollbar-thumb,
+    .inspector-inner::-webkit-scrollbar-thumb,
+    .modal-body::-webkit-scrollbar-thumb,
+    .result-list::-webkit-scrollbar-thumb,
+    .release-notes::-webkit-scrollbar-thumb {
       background: var(--scrollbar-thumb);
       border-radius: 999px;
     }
 
     html::-webkit-scrollbar-track,
-    .scroller::-webkit-scrollbar-track {
-      background: var(--scrollbar-track);
+    .scroller::-webkit-scrollbar-track,
+    .sidebar::-webkit-scrollbar-track,
+    .inspector-inner::-webkit-scrollbar-track,
+    .modal-body::-webkit-scrollbar-track,
+    .result-list::-webkit-scrollbar-track,
+    .release-notes::-webkit-scrollbar-track {
+      background: transparent;
     }
   }
 }

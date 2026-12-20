@@ -6,6 +6,7 @@ import type {
   BatchUninstallResult,
   CleanLeftoversRequest,
   CleanLeftoversResult,
+  DemoSandboxResult,
   ForceRemoveRequest,
   ForceRemoveResult,
   IconRequest,
@@ -81,7 +82,62 @@ const MOCK_ICONS: Record<string, string> = {
     '#115e59',
     '<rect x="12" y="16" width="40" height="32" rx="5" fill="#042f2e"/><path d="M16 34h7l4-10 6 18 4-8h11" stroke="#34d399" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
   ),
+  'demo:AetherTestDemo': svgIconDataUrl(
+    '#5e5ce6',
+    '#0a84ff',
+    '<path d="M24 14h16v6l9 18a6 6 0 01-5.4 8.7H20.4A6 6 0 0115 38l9-18v-6z" fill="none" stroke="#fff" stroke-width="3.5" stroke-linejoin="round"/><path d="M21 36h22" stroke="#93c5fd" stroke-width="3" stroke-linecap="round"/>',
+  ),
+  'demo:AetherBrokenDemo': svgIconDataUrl(
+    '#e5484d',
+    '#9f1239',
+    '<path d="M32 14L50 46H14L32 14z" fill="none" stroke="#fff" stroke-width="3.5" stroke-linejoin="round"/><path d="M32 26v9" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/><circle cx="32" cy="40.5" r="2.2" fill="#fff"/>',
+  ),
 };
+
+function createMockDemoApps(): InstalledApp[] {
+  return [
+    {
+      id: 'demo:AetherTestDemo',
+      name: 'Aether Test Demo',
+      publisher: 'Aether Test Lab',
+      version: '1.0.0',
+      installDate: '2026-12-20',
+      sizeBytes: 20_971_520,
+      source: 'win32',
+      installLocation: 'C:\\Users\\Demo\\AppData\\Local\\AetherTestDemo',
+      uninstallCommand: '"C:\\Users\\Demo\\AppData\\Local\\AetherTestDemo\\uninstall.cmd"',
+      quietUninstallCommand: '"C:\\Users\\Demo\\AppData\\Local\\AetherTestDemo\\uninstall.cmd"',
+      registryKey: 'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AetherTestDemo',
+      bundleOrPackageId: 'AetherTestDemo',
+      desktopFile: null,
+      iconSource: null,
+      isSystem: false,
+      isBroken: false,
+      brokenReason: null,
+      platform: 'windows',
+    },
+    {
+      id: 'demo:AetherBrokenDemo',
+      name: 'Aether Broken Path Demo',
+      publisher: 'Aether Test Lab',
+      version: '0.9.0',
+      installDate: '2026-12-20',
+      sizeBytes: 2_097_152,
+      source: 'win32',
+      installLocation: 'C:\\Users\\Demo\\AppData\\Local\\AetherBrokenDemo',
+      uninstallCommand: '"C:\\Users\\Demo\\AppData\\Local\\AetherBrokenDemo\\missing-uninstaller.exe"',
+      quietUninstallCommand: null,
+      registryKey: 'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AetherBrokenDemo',
+      bundleOrPackageId: 'AetherBrokenDemo',
+      desktopFile: null,
+      iconSource: null,
+      isSystem: false,
+      isBroken: true,
+      brokenReason: 'Uninstaller executable missing: C:\\Users\\Demo\\AppData\\Local\\AetherBrokenDemo\\missing-uninstaller.exe',
+      platform: 'windows',
+    },
+  ];
+}
 
 const INITIAL_MOCK_APPS: InstalledApp[] = [
   {
@@ -328,6 +384,7 @@ const INITIAL_MOCK_APPS: InstalledApp[] = [
     brokenReason: null,
     platform: 'windows',
   },
+  ...createMockDemoApps(),
 ];
 
 function buildMockLeftovers(app: InstalledApp): LeftoverItem[] {
@@ -450,7 +507,7 @@ export const bridge = {
     return {
       os: 'linux',
       arch: 'x86_64',
-      appVersion: '0.3.0',
+      appVersion: '0.4.0',
       backupDir: '~/.local/share/aetheruninstalltool/backups',
       logFile: '~/.local/share/aetheruninstalltool/logs.jsonl',
     };
@@ -784,8 +841,8 @@ export const bridge = {
     }
     await delay(100);
     return {
-      currentVersion: '0.3.0',
-      latestVersion: '0.3.0',
+      currentVersion: '0.4.0',
+      latestVersion: '0.4.0',
       hasUpdate: false,
       releaseNotes: '',
       releaseUrl: 'https://github.com/hankyleisplay/AetherUninstallTool/releases/latest',
@@ -827,5 +884,35 @@ export const bridge = {
       });
     }
     return () => {};
+  },
+
+  async createDemoTestApps(): Promise<DemoSandboxResult> {
+    if (isTauriRuntime()) {
+      return invoke<DemoSandboxResult>('create_demo_test_apps');
+    }
+    await delay(120);
+    const demos = createMockDemoApps();
+    const demoIds = new Set(demos.map((d) => d.id));
+    mockState.apps = [...mockState.apps.filter((a) => !demoIds.has(a.id)), ...demos];
+    return {
+      affectedCount: demos.length,
+      message: 'Created 2 preview sandbox demo apps.',
+    };
+  },
+
+  async cleanupDemoTestApps(): Promise<DemoSandboxResult> {
+    if (isTauriRuntime()) {
+      return invoke<DemoSandboxResult>('cleanup_demo_test_apps');
+    }
+    await delay(100);
+    const before = mockState.apps.length;
+    mockState.apps = mockState.apps.filter(
+      (a) => a.publisher.trim().toLowerCase() !== 'aether test lab',
+    );
+    const removed = before - mockState.apps.length;
+    return {
+      affectedCount: removed,
+      message: `Removed ${removed} preview sandbox demo app(s).`,
+    };
   },
 };

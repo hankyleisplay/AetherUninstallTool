@@ -11,6 +11,7 @@ import type {
   OperationLogEntry,
   OperationStatus,
 } from '../types';
+import { CustomSelect } from './CustomSelect';
 
 interface BackupsLogsViewProps {
   logs: OperationLogEntry[];
@@ -119,23 +120,19 @@ export function BackupsLogsView({
 
         {tab === 'logs' && (
           <div className="header-controls">
-            <label htmlFor="log-status-filter" className="visually-hidden">
-              {t.logs.filterAll}
-            </label>
-            <select
+            <CustomSelect<OperationStatus | 'all'>
               id="log-status-filter"
-              className="btn"
               value={statusFilter}
-              onChange={(e) =>
-                setStatusFilter(e.target.value as OperationStatus | 'all')
-              }
-            >
-              <option value="all">{t.logs.filterAll}</option>
-              <option value="success">{t.logs.statuses.success}</option>
-              <option value="partial">{t.logs.statuses.partial}</option>
-              <option value="simulated">{t.logs.statuses.simulated}</option>
-              <option value="failed">{t.logs.statuses.failed}</option>
-            </select>
+              ariaLabel={t.logs.filterLabel}
+              onChange={(next) => setStatusFilter(next)}
+              options={[
+                { value: 'all', label: t.logs.filterAll },
+                { value: 'success', label: t.logs.statuses.success },
+                { value: 'partial', label: t.logs.statuses.partial },
+                { value: 'simulated', label: t.logs.statuses.simulated },
+                { value: 'failed', label: t.logs.statuses.failed },
+              ]}
+            />
             <button
               type="button"
               className="btn"

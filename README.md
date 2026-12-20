@@ -38,21 +38,21 @@
 
 ## ✨ 核心亮點 / Highlights
 
-- **Raycast / Linear 現代感介面（v0.3.0 Redesign）**  
-  純黑底色（`#0a0a0c`）搭配紫→藍漸層（`#5e5ce6 → #0a84ff`）相對空間佔比橫條圖、兩欄式佈局與滑出式詳情面板、毛玻璃大搜尋框（`/` 快捷鍵）、Hover 批次勾選、紅色危險操作解除安裝鈕（`#e5484d`）與 `Inter` + `Noto Sans TC` 等寬數字排版。
+- **Raycast / Linear 現代感介面與果凍微互動（v0.4.0 Custom Controls & Jelly Physics）**  
+  純黑底色（`#0a0a0c`）搭配紫→藍漸層（`#5e5ce6 → #0a84ff`）相對空間佔比橫條圖、兩欄式佈局與滑出式詳情面板、毛玻璃大搜尋框（`/` 快捷鍵與單一自訂清除 `×` 鈕）、紅色危險解除安裝鈕（`#e5484d`）與 `Inter` + `Noto Sans TC` 等寬數字排版；**全面移除原生瀏覽器 `<select>`、核取方塊、`<progress>` 與原生搜尋清除鈕**，改以自訂漸層勾選框、膠囊開關、浮動下拉選單與細緻捲軸呈現，且全站按鈕按下皆具**果凍回彈效果**（自動尊重 `prefers-reduced-motion`）。
+- **獨立「測試沙盒（Demo 樣本）」與自身排除（Isolated Sandbox & Self-Exclusion）**  
+  新增獨立側邊欄選單「測試沙盒」，一鍵建立／清除僅位於使用者目錄（`HKCU` / `AppData` / `~/.local`）的安全模擬樣本（含正常解除安裝與失效路徑），絕不與真實軟體混雜；並於 Windows / macOS / Linux 全平台自動排除 `Aether Uninstaller` 本身，防止誤刪執行中的主程式。
+- **修復 Windows 強制移除與單一 UAC 提權批次清理（Resilient Force Remove & Single-UAC）**  
+  修正登錄檔守衛誤擋 `HKLM\SOFTWARE\[WOW6432Node\]Microsoft\Windows\CurrentVersion\Uninstall\<App>` 葉節點的問題（仍嚴格保護 `\Uninstall` 父機碼與系統 Hive）、修復 `WOW6432Node` 路徑、消除重複刪除、`Appx` 改走 `Remove-AppxPackage`，並將需要權限的安裝目錄與 `HKLM` 機碼合併為**單次 UAC 提權視窗**批次清除，完整回報任何失敗原因。
 - **精準原生圖示與無資料夾圖示降級（Native App Icons & Brand Monograms）**  
   Win32 / MSI 自動探測主執行檔（含 `bin/`、`Application/`、`jdk/bin/` 如 Eclipse Temurin、`chrome.exe` 等）與 `.ico` 資產；Store / Appx 直接解析 `AppxManifest.xml` MRT 縮放圖示；絕不顯示黃色資料夾圖示，無法擷取時降級為依名稱雜湊配色的圓角品牌字母方塊。
-- **智慧系統元件過濾（Smart System Appx & GUID Filtering）**  
-  預設隱藏 `C:\Windows\SystemApps`、Framework、NonRemovable、無可讀 DisplayName 及 GUID 命名套件；側邊欄提供「顯示系統元件」開關隨時檢視，列表副標題僅顯示「來源 · 版本」，發行商與 GUID 收納於詳情面板。
-- **更強韌的 Windows 解除安裝引擎（Resilient Windows Uninstaller）**  
-  支援動態 `%ENV%` 展開、引號內參數與 `.bat`/`.cmd`/`.msi` 執行檔解析、相對路徑與 Program Files 鏡像回退、UAC 提權執行（`os error 740`），並避免 `os error 3` 崩潰且提供一鍵「改用強制移除」救援路徑。
-- **極速非同步掃描（Blazing-Fast Async Scanning）**  
-  Windows 併發執行登錄檔與 Appx / `Get-StartApps` 掃描（`CREATE_NO_WINDOW` + UTF-8）；Linux 批次呼叫 `dpkg -S`；macOS 限制目錄遍歷上限；所有 I/O 指令皆以 `spawn_blocking` 非同步執行，完全不阻塞畫面。
+- **智慧系統元件過濾與極速非同步掃描（Smart Filtering & Async Scanning）**  
+  預設隱藏 `C:\Windows\SystemApps`、Framework、NonRemovable、無可讀 DisplayName 及 GUID 命名套件；列表副標題僅顯示「來源 · 版本」，發行商與 GUID 收納於詳情面板。Windows 併發執行登錄檔與 Appx 掃描（`CREATE_NO_WINDOW` + UTF-8），所有 I/O 皆透過 `spawn_blocking` 非同步執行。
 - **深度殘留掃描與全方位安全防護（Safety-First Design）**  
   - 停用詞與套件識別碼精準比對，標記 **安全（Safe）**、**注意（Caution）**、**高風險（High Risk）**。
-  - 嚴格路徑與登錄檔機碼守衛，阻擋系統根目錄、`$HOME`、`.config`、`Library` 與 `..` 穿越攻擊。
-  - **回收筒優先（Trash-first）**：預設移至系統資源回收筒／垃圾桶，移動失敗時會明確報錯，絕不靜默永久刪除。
-  - **本機備份快照與還原**：刪除前自動建立快照（單一快取上限 100 MB），Windows 同步支援 `reg export` / `reg import`。
+  - 嚴格路徑與登錄檔機碼守衛，阻擋系統根目錄、`$HOME`、`.config`、`Library`、`..` 穿越攻擊與 `\Uninstall` 容器本身。
+  - **回收筒優先（Trash-first）**：預設移至系統資源回收筒／垃圾桶，移動失敗時明確報錯。
+  - **本機備份快照與還原**：刪除前自動建立快照（單一快取上限 100 MB；單檔鎖定自動降級為中繼資料紀錄避免中斷清理），Windows 同步支援 `reg export` / `reg import`。
   - **模擬執行模式（Dry-Run）**：先預覽所有動作與釋放空間，不更動磁碟內容。
 - **內建自動更新與零卡頓雙語（SHA-256 Auto-Updater & Instant i18n）**  
   透過 GitHub Releases API 檢查最新版本，下載時強制驗證 **SHA-256 校驗碼**並啟動原生安裝程式；**繁體中文／English** 與 **跟隨系統／淺色／深色** 即時切換不重掃應用程式清單。

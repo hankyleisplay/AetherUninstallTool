@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod demo;
 pub mod error;
 pub mod icons;
 pub mod leftovers;
@@ -45,6 +46,8 @@ pub fn run() {
             commands::open_external_url,
             commands::check_for_updates,
             commands::download_and_install_update,
+            commands::create_demo_test_apps,
+            commands::cleanup_demo_test_apps,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aether Uninstaller");

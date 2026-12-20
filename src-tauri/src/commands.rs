@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -7,13 +7,15 @@ use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
+use crate::demo;
 use crate::error::AppError;
 use crate::icons;
 use crate::models::{
     AppSettings, BackupRecord, BatchUninstallResult, CleanLeftoversRequest, CleanLeftoversResult,
-    FailedItemError, ForceRemoveRequest, ForceRemoveResult, IconRequest, InstalledApp,
-    LeftoverItem, OperationAction, OperationLogEntry, OperationStatus, RestoreBackupResult,
-    SystemInfo, UninstallOptions, UninstallResult, UpdateInfo, UpdateInstallResult,
+    DemoSandboxResult, FailedItemError, ForceRemoveRequest, ForceRemoveResult, IconRequest,
+    InstalledApp, LeftoverItem, OperationAction, OperationLogEntry, OperationStatus,
+    RestoreBackupResult, SystemInfo, UninstallOptions, UninstallResult, UpdateInfo,
+    UpdateInstallResult,
 };
 use crate::safety::{create_backup_snapshot, restore_backup_snapshot};
 use crate::scanner;
@@ -319,6 +321,17 @@ pub async fn clean_leftovers(
     .await
 }
 
+fn normalize_target_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    while s.len() > 1 && s.ends_with('/') {
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    s
+}
+
 #[tauri::command]
 pub async fn force_remove_app(
     state: State<'_, AppState>,
@@ -326,28 +339,38 @@ pub async fn force_remove_app(
 ) -> Result<ForceRemoveResult, AppError> {
     let storage = state.storage.clone();
     run_blocking(move || {
-        let mut backup_items = request.leftovers.clone();
+        let mut backup_items = Vec::new();
+        let mut backup_seen = HashSet::new();
+        for item in &request.leftovers {
+            if backup_seen.insert(normalize_target_key(&item.path)) {
+                backup_items.push(item.clone());
+            }
+        }
         if let Some(desktop) = request.app.desktop_file.as_deref() {
-            backup_items.push(LeftoverItem {
-                id: Uuid::new_v4().to_string(),
-                path: desktop.to_string(),
-                kind: crate::models::LeftoverKind::Shortcut,
-                risk: crate::models::RiskLevel::Safe,
-                size_bytes: crate::safety::compute_path_size(Path::new(desktop)),
-                reason: "Desktop entry".to_string(),
-                selected_by_default: true,
-            });
+            if backup_seen.insert(normalize_target_key(desktop)) {
+                backup_items.push(LeftoverItem {
+                    id: Uuid::new_v4().to_string(),
+                    path: desktop.to_string(),
+                    kind: crate::models::LeftoverKind::Shortcut,
+                    risk: crate::models::RiskLevel::Safe,
+                    size_bytes: crate::safety::compute_path_size(Path::new(desktop)),
+                    reason: "Desktop entry".to_string(),
+                    selected_by_default: true,
+                });
+            }
         }
         if let Some(reg) = request.app.registry_key.as_deref() {
-            backup_items.push(LeftoverItem {
-                id: Uuid::new_v4().to_string(),
-                path: reg.to_string(),
-                kind: crate::models::LeftoverKind::RegistryKey,
-                risk: crate::models::RiskLevel::Caution,
-                size_bytes: 0,
-                reason: "Registry uninstall key".to_string(),
-                selected_by_default: true,
-            });
+            if backup_seen.insert(normalize_target_key(reg)) {
+                backup_items.push(LeftoverItem {
+                    id: Uuid::new_v4().to_string(),
+                    path: reg.to_string(),
+                    kind: crate::models::LeftoverKind::RegistryKey,
+                    risk: crate::models::RiskLevel::Caution,
+                    size_bytes: 0,
+                    reason: "Registry uninstall key".to_string(),
+                    selected_by_default: true,
+                });
+            }
         }
 
         let backup_id = if request.create_backup && !request.dry_run && !backup_items.is_empty() {
@@ -365,7 +388,34 @@ pub async fn force_remove_app(
         let (mut removed_paths, mut failed_items, mut freed_bytes) =
             scanner::force_remove_platform_entry(&request.app, request.prefer_trash, request.dry_run);
 
+        let mut handled = HashSet::new();
+        for p in &removed_paths {
+            handled.insert(normalize_target_key(p));
+        }
+        for f in &failed_items {
+            handled.insert(normalize_target_key(&f.path));
+        }
+        if let Some(loc) = request.app.install_location.as_deref() {
+            if !loc.trim().is_empty() {
+                handled.insert(normalize_target_key(loc));
+            }
+        }
+        if let Some(reg) = request.app.registry_key.as_deref() {
+            if !reg.trim().is_empty() {
+                handled.insert(normalize_target_key(reg));
+            }
+        }
+        if let Some(desktop) = request.app.desktop_file.as_deref() {
+            if !desktop.trim().is_empty() {
+                handled.insert(normalize_target_key(desktop));
+            }
+        }
+
         for item in &request.leftovers {
+            let norm = normalize_target_key(&item.path);
+            if !handled.insert(norm) {
+                continue;
+            }
             match scanner::delete_platform_item(item, request.prefer_trash, request.dry_run) {
                 Ok(bytes) => {
                     freed_bytes += bytes;
@@ -376,6 +426,16 @@ pub async fn force_remove_app(
                     reason: err.to_string(),
                 }),
             }
+        }
+
+        #[cfg(target_os = "windows")]
+        if !request.dry_run && !failed_items.is_empty() {
+            crate::scanner::windows::retry_force_remove_elevated(
+                &mut removed_paths,
+                &mut failed_items,
+                &mut freed_bytes,
+                request.prefer_trash,
+            );
         }
 
         let action = if request.app.is_broken {
@@ -638,4 +698,14 @@ pub async fn download_and_install_update(
     expected_sha256: Option<String>,
 ) -> Result<UpdateInstallResult, AppError> {
     updater::download_and_install_update(app, download_url, asset_name, expected_sha256).await
+}
+
+#[tauri::command]
+pub async fn create_demo_test_apps() -> Result<DemoSandboxResult, AppError> {
+    run_blocking(demo::create_demo_test_apps).await
+}
+
+#[tauri::command]
+pub async fn cleanup_demo_test_apps() -> Result<DemoSandboxResult, AppError> {
+    run_blocking(demo::cleanup_demo_test_apps).await
 }

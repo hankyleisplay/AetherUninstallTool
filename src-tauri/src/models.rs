@@ -321,3 +321,10 @@ pub struct UpdateInstallResult {
     pub message: String,
     pub will_exit: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DemoSandboxResult {
+    pub affected_count: usize,
+    pub message: String,
+}
