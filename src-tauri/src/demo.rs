@@ -50,7 +50,7 @@ mod platform {
         let demo_dir_str = demo_dir.to_string_lossy().into_owned();
         let icon_path_str = icon_path.to_string_lossy().into_owned();
         let uninst_path = demo_dir.join("uninstall.cmd");
-        let uninst_script = build_windows_demo_uninstall_script(DEMO_REG_TEST);
+        let uninst_script = super::build_windows_demo_uninstall_script(DEMO_REG_TEST);
         fs::write(&uninst_path, uninst_script)?;
 
         fs::write(
