@@ -50,9 +50,7 @@ mod platform {
         let demo_dir_str = demo_dir.to_string_lossy().into_owned();
         let icon_path_str = icon_path.to_string_lossy().into_owned();
         let uninst_path = demo_dir.join("uninstall.cmd");
-        let uninst_script = format!(
-            "@echo off\r\ncd /d \"%TEMP%\"\r\nreg delete \"HKCU\\{DEMO_REG_TEST}\" /f >nul 2>&1\r\nrmdir /s /q \"{demo_dir_str}\" >nul 2>&1\r\nexit /b 0\r\n"
-        );
+        let uninst_script = build_windows_demo_uninstall_script(DEMO_REG_TEST);
         fs::write(&uninst_path, uninst_script)?;
 
         fs::write(
@@ -333,6 +331,17 @@ mod platform {
     }
 }
 
+/// Builds the Windows `uninstall.cmd` script for `Aether Test Demo`.
+///
+/// Resolves its own directory in native Unicode, moves CWD to `%TEMP%`, deletes the HKCU
+/// uninstall key, and runs `rmdir` + `exit 0` inside a single parenthesized block so `cmd.exe`
+/// parses the block into memory before removing the script file itself.
+pub fn build_windows_demo_uninstall_script(reg_subkey: &str) -> String {
+    format!(
+        "@echo off\r\nsetlocal\r\nfor %%I in (\"%~dp0.\") do set \"DEMO_DIR=%%~fI\"\r\ncd /d \"%TEMP%\"\r\nreg delete \"HKCU\\{reg_subkey}\" /f >nul 2>&1\r\n(\r\n  rmdir /s /q \"%DEMO_DIR%\" >nul 2>&1\r\n  exit 0\r\n)\r\n"
+    )
+}
+
 /// Creates harmless user-scoped sandbox demo applications for safe UI/uninstall testing.
 pub fn create_demo_test_apps() -> Result<DemoSandboxResult, AppError> {
     platform::create_demo_test_apps()
@@ -341,4 +350,57 @@ pub fn create_demo_test_apps() -> Result<DemoSandboxResult, AppError> {
 /// Removes all sandbox demo applications created by [`create_demo_test_apps`].
 pub fn cleanup_demo_test_apps() -> Result<DemoSandboxResult, AppError> {
     platform::cleanup_demo_test_apps()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_demo_uninstall_script_uses_parenthesized_self_delete_block() {
+        let script = build_windows_demo_uninstall_script(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AetherTestDemo",
+        );
+        assert!(script.contains(r#"for %%I in ("%~dp0.") do set "DEMO_DIR=%%~fI""#));
+        assert!(script.contains("cd /d \"%TEMP%\""));
+        assert!(!script.contains("exit /b"));
+        let block_start = script.find("(\r\n").expect("parenthesized block start");
+        let block_end = script.find("\r\n)").expect("parenthesized block end");
+        let block = &script[block_start..block_end];
+        assert!(block.contains(r#"rmdir /s /q "%DEMO_DIR%" >nul 2>&1"#));
+        assert!(block.contains("exit 0"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_demo_uninstall_script_exits_zero_and_removes_dir() {
+        use std::fs;
+        use std::process::Command;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let demo_dir = temp.path().join("AetherTestDemo");
+        fs::create_dir_all(&demo_dir).unwrap();
+        fs::write(demo_dir.join("payload.bin"), b"demo").unwrap();
+        fs::write(demo_dir.join("AetherTestDemo.ico"), b"ico").unwrap();
+        let uninst_path = demo_dir.join("uninstall.cmd");
+        let script =
+            build_windows_demo_uninstall_script(r"SOFTWARE\AetherUninstallToolUnitTestNonexistent");
+        fs::write(&uninst_path, script).unwrap();
+
+        let output = Command::new("cmd.exe")
+            .args(["/D", "/C", "call"])
+            .arg(&uninst_path)
+            .current_dir(&demo_dir)
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "expected exit 0, got {:?}; stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert!(!demo_dir.exists(), "demo_dir should be deleted");
+    }
 }

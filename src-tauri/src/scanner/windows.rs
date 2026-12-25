@@ -802,6 +802,7 @@ pub fn uninstall_single_app(
         });
 
     let prog_lower = clean_prog.to_ascii_lowercase();
+    let is_batch = prog_lower.ends_with(".bat") || prog_lower.ends_with(".cmd");
     let (exec_prog, exec_args) = if prog_lower.ends_with(".msi") {
         let mut msi_args = vec!["/X".to_string(), clean_prog.clone()];
         if options.silent {
@@ -809,15 +810,24 @@ pub fn uninstall_single_app(
             msi_args.push("/norestart".to_string());
         }
         ("msiexec.exe".to_string(), msi_args)
-    } else if prog_lower.ends_with(".bat") || prog_lower.ends_with(".cmd") {
-        let mut cmd_args = vec!["/C".to_string(), clean_prog.clone()];
+    } else if is_batch {
+        let mut cmd_args = vec![
+            "/D".to_string(),
+            "/C".to_string(),
+            "call".to_string(),
+            clean_prog.clone(),
+        ];
         cmd_args.extend(args.clone());
         ("cmd.exe".to_string(), cmd_args)
     } else {
         (clean_prog.clone(), args.clone())
     };
 
-    let mut command = Command::new(&exec_prog);
+    let mut command = if is_batch && options.silent {
+        hidden_command(&exec_prog)
+    } else {
+        Command::new(&exec_prog)
+    };
     command.args(&exec_args);
     if let Some(wd) = working_dir {
         command.current_dir(wd);
@@ -861,18 +871,27 @@ pub fn uninstall_single_app(
     };
 
     let success = output.status.success();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let message = if success {
+        format!("Successfully uninstalled {}", app.name)
+    } else if let Some(first_line) = stderr.lines().find(|l| !l.trim().is_empty()) {
+        format!(
+            "Uninstaller exited with status {:?}: {}",
+            output.status.code(),
+            first_line.trim()
+        )
+    } else {
+        format!("Uninstaller exited with status {:?}", output.status.code())
+    };
     Ok(UninstallResult {
         app_id: app.id.clone(),
         app_name: app.name.clone(),
         success,
         exit_code: output.status.code(),
-        message: if success {
-            format!("Successfully uninstalled {}", app.name)
-        } else {
-            format!("Uninstaller exited with status {:?}", output.status.code())
-        },
-        stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        message,
+        stdout,
+        stderr,
         dry_run: false,
     })
 }

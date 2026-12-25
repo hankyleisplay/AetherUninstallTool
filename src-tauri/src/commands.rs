@@ -118,6 +118,20 @@ pub async fn uninstall_app(
 ) -> Result<UninstallResult, AppError> {
     let storage = state.storage.clone();
     run_blocking(move || {
+        let current_exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        if crate::scanner::parsers::is_self_app(
+            &app.name,
+            app.bundle_or_package_id.as_deref(),
+            app.install_location.as_deref(),
+            app.registry_key.as_deref(),
+            current_exe_dir.as_deref(),
+        ) {
+            return Err(AppError::ProtectedPath(
+                "Cannot remove Aether Uninstaller itself".to_string(),
+            ));
+        }
         let mut backup_id = None;
         if options.create_backup && !options.dry_run {
             if let Some(desktop) = app.desktop_file.as_deref() {
@@ -339,6 +353,20 @@ pub async fn force_remove_app(
 ) -> Result<ForceRemoveResult, AppError> {
     let storage = state.storage.clone();
     run_blocking(move || {
+        let current_exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        if crate::scanner::parsers::is_self_app(
+            &request.app.name,
+            request.app.bundle_or_package_id.as_deref(),
+            request.app.install_location.as_deref(),
+            request.app.registry_key.as_deref(),
+            current_exe_dir.as_deref(),
+        ) {
+            return Err(AppError::ProtectedPath(
+                "Cannot remove Aether Uninstaller itself".to_string(),
+            ));
+        }
         let mut backup_items = Vec::new();
         let mut backup_seen = HashSet::new();
         for item in &request.leftovers {

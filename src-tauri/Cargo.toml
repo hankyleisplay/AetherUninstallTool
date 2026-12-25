@@ -1,6 +1,6 @@
 [package]
 name = "aether-uninstall-tool"
-version = "0.4.1"
+version = "0.4.2"
 description = "Cross-platform application uninstaller and leftover cleaner"
 authors = ["hankyleisplay"]
 license = "GPL-3.0-only"

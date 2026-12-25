@@ -277,7 +277,7 @@ export function LeftoverModal({
                   setCheckedIds(
                     new Set(
                       items
-                        .filter((i) => i.risk === 'safe' || i.risk === 'caution')
+                        .filter((i) => i.selectedByDefault)
                         .map((i) => i.id),
                     ),
                   )

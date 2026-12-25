@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::models::{InstalledApp, LeftoverItem, LeftoverKind, RiskLevel};
-use crate::safety::{compute_path_size, validate_deletable_path};
+use crate::safety::{compute_path_size, is_self_protected_path, validate_deletable_path};
 
 /// A directory root scanned for leftover application folders or files.
 #[derive(Debug, Clone)]
@@ -102,22 +102,26 @@ fn strip_version_noise(name: &str) -> String {
 pub fn extract_search_tokens(app: &InstalledApp) -> (Vec<String>, Vec<String>) {
     let mut exact_ids = Vec::new();
     let mut name_tokens = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen_exact = HashSet::new();
+    let mut seen_name = HashSet::new();
 
     if let Some(bundle_id) = app.bundle_or_package_id.as_deref() {
         let lower = bundle_id.trim().to_ascii_lowercase();
-        if lower.len() >= 4 && !STOPWORDS.contains(&lower.as_str()) && seen.insert(lower.clone()) {
+        if lower.len() >= 4
+            && !STOPWORDS.contains(&lower.as_str())
+            && seen_exact.insert(lower.clone())
+        {
             exact_ids.push(lower.clone());
         }
         let norm = normalize_token(bundle_id);
-        if norm.len() >= 4 && seen.insert(norm.clone()) {
+        if norm.len() >= 4 && seen_exact.insert(norm.clone()) {
             exact_ids.push(norm);
         }
         if let Some(last) = bundle_id.rsplit('.').next() {
             let last_norm = normalize_token(last);
             if last_norm.len() >= 4
                 && !STOPWORDS.contains(&last_norm.as_str())
-                && seen.insert(last_norm.clone())
+                && seen_name.insert(last_norm.clone())
             {
                 name_tokens.push(last_norm);
             }
@@ -134,7 +138,7 @@ pub fn extract_search_tokens(app: &InstalledApp) -> (Vec<String>, Vec<String>) {
     let compact_full = normalize_token(&stripped);
     if compact_full.len() >= 4
         && !STOPWORDS.contains(&compact_full.as_str())
-        && seen.insert(compact_full.clone())
+        && seen_name.insert(compact_full.clone())
     {
         name_tokens.push(compact_full);
     }
@@ -142,16 +146,9 @@ pub fn extract_search_tokens(app: &InstalledApp) -> (Vec<String>, Vec<String>) {
     let compact_significant = significant_words.join("");
     if compact_significant.len() >= 4
         && !STOPWORDS.contains(&compact_significant.as_str())
-        && seen.insert(compact_significant.clone())
+        && seen_name.insert(compact_significant.clone())
     {
         name_tokens.push(compact_significant);
-    }
-
-    // Add individual significant words if the app name has multiple words
-    for word in significant_words {
-        if word.len() >= 5 && seen.insert(word.clone()) {
-            name_tokens.push(word);
-        }
     }
 
     (exact_ids, name_tokens)
@@ -219,6 +216,9 @@ pub fn scan_directory_candidates(
         };
         for entry in read_dir.flatten() {
             let entry_path = entry.path();
+            if is_self_protected_path(&entry_path) {
+                continue;
+            }
             let entry_name = entry.file_name().to_string_lossy().to_string();
             let entry_norm = normalize_token(&entry_name);
 
@@ -247,6 +247,9 @@ pub fn scan_directory_candidates(
                 if let Ok(nested_dir) = fs::read_dir(&entry_path) {
                     for nested in nested_dir.flatten() {
                         let nested_path = nested.path();
+                        if is_self_protected_path(&nested_path) {
+                            continue;
+                        }
                         let nested_name = nested.file_name().to_string_lossy().to_string();
                         if let Some((reason_detail, exact)) =
                             entry_matches(&nested_name, &exact_ids, &name_tokens)
@@ -308,7 +311,8 @@ fn maybe_push_item(
         (RiskLevel::Caution, false) => RiskLevel::High,
     };
 
-    let selected_by_default = matches!(risk, RiskLevel::Safe | RiskLevel::Caution);
+    let selected_by_default =
+        exact_match && matches!(risk, RiskLevel::Safe | RiskLevel::Caution);
     let kind = if candidate.is_file()
         && matches!(root.kind, LeftoverKind::Directory | LeftoverKind::Cache | LeftoverKind::Config)
     {
@@ -417,5 +421,79 @@ mod tests {
         let (exact_ids, name_tokens) = extract_search_tokens(&app);
         assert!(exact_ids.is_empty());
         assert!(!name_tokens.iter().any(|t| t == "microsoft" || t == "app"));
+    }
+
+    #[test]
+    fn excludes_self_app_dirs_and_never_default_selects_fuzzy_matches() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        let local = home.join("AppData/Local");
+        let roaming = home.join("AppData/Roaming");
+        for dir in [
+            local.join("AetherTestDemo"),
+            roaming.join("AetherTestDemo"),
+            local.join("AetherTestDemoCache"),
+            local.join("AetherBrokenDemo"),
+            local.join("com.hankyleisplay.aetheruninstalltool"),
+            local.join("Aether Uninstaller"),
+            local.join("hankyleisplay/AetherUninstallTool"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let roots = vec![
+            SearchRoot {
+                path: local.clone(),
+                kind: LeftoverKind::Cache,
+                default_risk: RiskLevel::Safe,
+                label: "Local AppData".to_string(),
+                recurse_one_level: true,
+            },
+            SearchRoot {
+                path: roaming.clone(),
+                kind: LeftoverKind::Config,
+                default_risk: RiskLevel::Caution,
+                label: "Roaming AppData".to_string(),
+                recurse_one_level: true,
+            },
+        ];
+
+        let demo_app = sample_app("Aether Test Demo", "Aether Test Lab", Some("AetherTestDemo"));
+        let results = scan_directory_candidates(&roots, &demo_app, Some(&home));
+
+        let find_by_suffix = |suffix: &str| {
+            let expected = home.join(suffix).to_string_lossy().to_string();
+            results.iter().find(|item| item.path == expected)
+        };
+
+        let local_demo = find_by_suffix("AppData/Local/AetherTestDemo")
+            .expect("Local/AetherTestDemo should match");
+        assert!(local_demo.selected_by_default);
+
+        let roaming_demo = find_by_suffix("AppData/Roaming/AetherTestDemo")
+            .expect("Roaming/AetherTestDemo should match");
+        assert!(roaming_demo.selected_by_default);
+
+        let cache_demo = find_by_suffix("AppData/Local/AetherTestDemoCache")
+            .expect("Local/AetherTestDemoCache should match as fuzzy");
+        assert!(cache_demo.reason.contains("Application name match"));
+        assert!(!cache_demo.selected_by_default);
+
+        assert!(find_by_suffix("AppData/Local/AetherBrokenDemo").is_none());
+        assert!(find_by_suffix("AppData/Local/com.hankyleisplay.aetheruninstalltool").is_none());
+        assert!(find_by_suffix("AppData/Local/Aether Uninstaller").is_none());
+        assert!(find_by_suffix("AppData/Local/hankyleisplay/AetherUninstallTool").is_none());
+
+        // Even an app whose name overlaps with Aether Uninstaller MUST NOT match self folders
+        let helper_app = sample_app("Aether Uninstaller Helper", "hankyleisplay", None);
+        let helper_results = scan_directory_candidates(&roots, &helper_app, Some(&home));
+        assert!(
+            !helper_results.iter().any(|item| {
+                item.path.contains("com.hankyleisplay.aetheruninstalltool")
+                    || item.path.contains("Aether Uninstaller")
+                    || item.path.contains("AetherUninstallTool")
+            }),
+            "self directories must always be excluded from leftovers"
+        );
     }
 }

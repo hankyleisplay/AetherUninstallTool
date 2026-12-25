@@ -1,9 +1,16 @@
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
+use directories::ProjectDirs;
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+const SELF_PROTECTED_NAMES: &[&str] = &[
+    "comhankyleisplayaetheruninstalltool",
+    "aetheruninstaller",
+    "aetheruninstalltool",
+];
 
 use crate::error::AppError;
 use crate::models::{
@@ -127,10 +134,132 @@ fn has_parent_traversal(raw: &str) -> bool {
         .any(|segment| segment == "..")
 }
 
+fn alnum_lower(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn segment_matches_self(segment: &str) -> bool {
+    let lower = segment.trim().to_ascii_lowercase();
+    let mut stripped = lower.as_str();
+    for suffix in [
+        ".app",
+        ".exe",
+        ".lnk",
+        ".desktop",
+        ".plist",
+        ".savedstate",
+        ".cmd",
+        ".bat",
+    ] {
+        if let Some(head) = stripped.strip_suffix(suffix) {
+            stripped = head;
+            break;
+        }
+    }
+    let norm = alnum_lower(stripped);
+    SELF_PROTECTED_NAMES.contains(&norm.as_str())
+}
+
+fn paths_overlap(a: &str, b: &str, case_insensitive: bool) -> bool {
+    let a_norm = normalize_slashes(a);
+    let b_norm = normalize_slashes(b);
+    let (a_cmp, b_cmp) = if case_insensitive {
+        (a_norm.to_ascii_lowercase(), b_norm.to_ascii_lowercase())
+    } else {
+        (a_norm, b_norm)
+    };
+    a_cmp == b_cmp
+        || a_cmp.starts_with(&format!("{b_cmp}/"))
+        || b_cmp.starts_with(&format!("{a_cmp}/"))
+}
+
+fn self_runtime_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            push_unique(exe_dir.to_path_buf());
+            if exe_dir.ends_with("Contents/MacOS") {
+                if let Some(bundle_root) = exe_dir.parent().and_then(|c| c.parent()) {
+                    if bundle_root
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                    {
+                        push_unique(bundle_root.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(proj) = ProjectDirs::from("com", "hankyleisplay", "AetherUninstallTool") {
+        for dir in [
+            proj.data_local_dir(),
+            proj.data_dir(),
+            proj.config_dir(),
+            proj.cache_dir(),
+        ] {
+            push_unique(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                if parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(segment_matches_self)
+                {
+                    push_unique(parent.to_path_buf());
+                }
+            }
+        }
+    }
+
+    roots
+}
+
+/// Returns true when `path` refers to (or overlaps with) Aether Uninstaller's own
+/// identifiers, runtime install directory, or data directories.
+pub fn is_self_protected_path_with(path: &Path, extra_roots: &[PathBuf]) -> bool {
+    let raw = path.to_string_lossy();
+    let norm = normalize_slashes(&raw);
+    if norm.split('/').any(segment_matches_self) {
+        return true;
+    }
+
+    let case_insensitive =
+        is_windows_drive_path(&norm) || cfg!(target_os = "windows") || cfg!(target_os = "macos");
+    for root in extra_roots {
+        let root_raw = root.to_string_lossy();
+        let root_norm = normalize_slashes(&root_raw);
+        if root_norm.is_empty() || root_norm == "/" {
+            continue;
+        }
+        if is_windows_drive_path(&root_norm) && root_norm.len() <= 3 {
+            continue;
+        }
+        if paths_overlap(&norm, &root_norm, case_insensitive) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns true when `path` refers to Aether Uninstaller's own files or directories.
+pub fn is_self_protected_path(path: &Path) -> bool {
+    is_self_protected_path_with(path, &self_runtime_roots())
+}
+
 /// Validates that a filesystem path is safe to delete or restore into.
 ///
 /// Rejects empty paths, relative paths, parent directory traversal (`..`),
-/// OS roots, system folders, `$HOME`, and direct user container directories.
+/// self-application paths, OS roots, system folders, `$HOME`, and direct user container directories.
 pub fn validate_deletable_path(path: &Path, home_dir: Option<&Path>) -> Result<(), AppError> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() {
@@ -154,6 +283,12 @@ pub fn validate_deletable_path(path: &Path, home_dir: Option<&Path>) -> Result<(
     if !is_abs_unix && !is_abs_win {
         return Err(AppError::ProtectedPath(format!(
             "relative paths are forbidden: {raw}"
+        )));
+    }
+
+    if is_self_protected_path(path) {
+        return Err(AppError::ProtectedPath(format!(
+            "protected self application path: {raw}"
         )));
     }
 
@@ -269,6 +404,11 @@ pub fn validate_registry_key(key: &str) -> Result<(), AppError> {
     if parts.len() < 3 {
         return Err(AppError::ProtectedPath(format!(
             "registry key is too shallow: {key}"
+        )));
+    }
+    if parts.iter().any(|seg| segment_matches_self(seg)) {
+        return Err(AppError::ProtectedPath(format!(
+            "protected self registry key: {key}"
         )));
     }
 
@@ -820,5 +960,69 @@ mod tests {
         assert_eq!(restored.restored_count, 1);
         assert!(restored.failed_items.is_empty());
         assert_eq!(fs::read_to_string(&cfg_file).unwrap(), r#"{"theme":"dark"}"#);
+    }
+
+    #[test]
+    fn protects_self_paths_and_registry_keys_while_allowing_demo_apps() {
+        let home = Path::new("/home/alice");
+        for blocked in [
+            r"C:\Users\HANSON\AppData\Local\com.hankyleisplay.aetheruninstalltool",
+            r"C:\Users\HANSON\AppData\Local\Aether Uninstaller",
+            r"C:\Users\HANSON\AppData\Local\Aether Uninstaller\resources",
+            r"C:\Users\HANSON\AppData\Local\hankyleisplay\AetherUninstallTool",
+            "/Applications/Aether Uninstaller.app",
+            "/home/alice/.local/share/aetheruninstalltool",
+            "/Users/alice/Library/Preferences/com.hankyleisplay.aetheruninstalltool.plist",
+        ] {
+            assert!(
+                validate_deletable_path(Path::new(blocked), Some(home)).is_err(),
+                "expected self path to be blocked: {blocked}"
+            );
+        }
+
+        let custom_roots = vec![PathBuf::from(r"D:\CustomTools\MyUninstaller")];
+        assert!(is_self_protected_path_with(
+            Path::new(r"D:\CustomTools\MyUninstaller"),
+            &custom_roots
+        ));
+        assert!(is_self_protected_path_with(
+            Path::new(r"D:\CustomTools\MyUninstaller\sub"),
+            &custom_roots
+        ));
+        assert!(!is_self_protected_path_with(
+            Path::new(r"D:\CustomTools\MyUninstallerOther"),
+            &custom_roots
+        ));
+
+        for allowed in [
+            r"C:\Users\HANSON\AppData\Local\AetherTestDemo",
+            r"C:\Users\HANSON\AppData\Local\AetherTestDemoCache",
+            r"C:\Users\HANSON\AppData\Local\AetherBrokenDemo",
+            "/home/alice/.local/share/aether-demo/AetherTestDemo",
+        ] {
+            assert!(
+                validate_deletable_path(Path::new(allowed), Some(home)).is_ok(),
+                "expected demo path to remain allowed: {allowed}"
+            );
+        }
+
+        assert!(
+            validate_registry_key(
+                r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Aether Uninstaller"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_registry_key(
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AetherUninstallTool"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_registry_key(
+                r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AetherTestDemo"
+            )
+            .is_ok()
+        );
     }
 }
