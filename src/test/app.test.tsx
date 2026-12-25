@@ -232,4 +232,48 @@ describe('AetherUninstallTool UI', () => {
     fireEvent.click(screen.getAllByRole('button', { name: '關閉' })[0]);
     expect(within(screen.getByRole('list')).getByText('Obsidian')).toBeInTheDocument();
   });
+
+  it('shows in-place update banner on startup and triggers downloadAndInstallUpdate on 1-click', async () => {
+    vi.spyOn(bridge, 'checkForUpdates').mockResolvedValue({
+      currentVersion: '0.4.3',
+      latestVersion: '0.5.0',
+      hasUpdate: true,
+      releaseNotes: 'Seamless in-place upgrade test',
+      releaseUrl: 'https://github.com/hankyleisplay/AetherUninstallTool/releases/tag/v0.5.0',
+      publishedAt: '2026-12-25T00:00:00Z',
+      assetName: 'Aether.Uninstaller_0.5.0_x64-setup.exe',
+      assetSize: 12_345_678,
+      downloadUrl:
+        'https://github.com/hankyleisplay/AetherUninstallTool/releases/download/v0.5.0/Aether.Uninstaller_0.5.0_x64-setup.exe',
+      expectedSha256: null,
+    });
+    const installSpy = vi.spyOn(bridge, 'downloadAndInstallUpdate').mockResolvedValue({
+      launched: true,
+      filePath: 'C:\\Temp\\Aether.Uninstaller_0.5.0_x64-setup.exe',
+      message: 'In-place upgrade started; applying update and relaunching automatically',
+      willExit: true,
+    });
+
+    render(
+      <I18nProvider>
+        <App />
+      </I18nProvider>,
+    );
+
+    const updateNowBtn = await screen.findByRole('button', { name: '一鍵覆蓋更新' });
+    expect(
+      screen.getByText(/發現新版本 v0\.5\.0（目前 v0\.4\.3）/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(updateNowBtn);
+
+    await waitFor(() => {
+      expect(installSpy).toHaveBeenCalledTimes(1);
+      expect(installSpy).toHaveBeenCalledWith(
+        'https://github.com/hankyleisplay/AetherUninstallTool/releases/download/v0.5.0/Aether.Uninstaller_0.5.0_x64-setup.exe',
+        'Aether.Uninstaller_0.5.0_x64-setup.exe',
+        null,
+      );
+    });
+  });
 });

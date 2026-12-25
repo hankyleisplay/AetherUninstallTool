@@ -493,6 +493,41 @@
     flex-shrink: 0;
   }
 
+  /* In-place Update Banner */
+  .update-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 24px;
+    background-color: var(--accent-soft);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 600;
+    border-block-end: 1px solid var(--border-selected);
+    flex-shrink: 0;
+  }
+
+  .update-banner-copy {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-inline-size: 0;
+    color: var(--text-primary);
+  }
+
+  .update-banner-copy svg {
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .update-banner-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
   /* Overlay slide-over drawer on narrower screens */
   @media (max-width: 1040px) {
     .inspector-backdrop[data-open='true'] {

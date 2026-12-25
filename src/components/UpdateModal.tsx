@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -16,13 +16,22 @@ import { CustomProgress } from './CustomProgress';
 interface UpdateModalProps {
   open: boolean;
   info: UpdateInfo | null;
+  autoStart?: boolean;
+  onAutoStartConsumed?: () => void;
   onClose: () => void;
 }
 
-export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
+export function UpdateModal({
+  open,
+  info,
+  autoStart = false,
+  onAutoStartConsumed,
+  onClose,
+}: UpdateModalProps) {
   const { t } = useI18n();
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const autoStartedRef = useRef(false);
 
   const [phase, setPhase] = useState<'idle' | 'working' | 'done' | 'error'>('idle');
   const [progress, setProgress] = useState<UpdateDownloadProgress | null>(null);
@@ -40,8 +49,11 @@ export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
       if (!dialog.open && typeof dialog.showModal === 'function') {
         dialog.showModal();
       }
-    } else if (dialog.open) {
-      dialog.close();
+    } else {
+      autoStartedRef.current = false;
+      if (dialog.open) {
+        dialog.close();
+      }
     }
   }, [open, info]);
 
@@ -63,18 +75,19 @@ export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
     };
   }, [open]);
 
-  if (!open || !info) {
-    return <dialog ref={dialogRef} className="modal" aria-labelledby={titleId} />;
-  }
+  const canDirectDownload = Boolean(info?.downloadUrl && info?.assetName);
 
-  const canDirectDownload = Boolean(info.downloadUrl && info.assetName);
-
-  const handleInstall = async () => {
-    if (!info.downloadUrl || !info.assetName) {
+  const handleInstall = useCallback(async () => {
+    if (!info?.downloadUrl || !info?.assetName) {
       return;
     }
     setPhase('working');
-    setProgress({ downloadedBytes: 0, totalBytes: info.assetSize, percent: 0, stage: 'downloading' });
+    setProgress({
+      downloadedBytes: 0,
+      totalBytes: info.assetSize,
+      percent: 0,
+      stage: 'downloading',
+    });
     setMessage('');
     try {
       const res = await bridge.downloadAndInstallUpdate(
@@ -94,7 +107,26 @@ export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
             : String(err);
       setMessage(errMsg);
     }
-  };
+  }, [info]);
+
+  useEffect(() => {
+    if (
+      open &&
+      info &&
+      autoStart &&
+      canDirectDownload &&
+      phase === 'idle' &&
+      !autoStartedRef.current
+    ) {
+      autoStartedRef.current = true;
+      onAutoStartConsumed?.();
+      void handleInstall();
+    }
+  }, [open, info, autoStart, canDirectDownload, phase, onAutoStartConsumed, handleInstall]);
+
+  if (!open || !info) {
+    return <dialog ref={dialogRef} className="modal" aria-labelledby={titleId} />;
+  }
 
   const progressLabel =
     progress?.stage === 'verifying'
@@ -154,6 +186,7 @@ export function UpdateModal({ open, info, onClose }: UpdateModalProps) {
                 latest: info.latestVersion,
               })}
             </div>
+            <div style={{ fontSize: 12, marginTop: 3 }}>{t.updates.inPlaceNote}</div>
             {info.assetName && (
               <div style={{ fontSize: 12, marginTop: 2 }}>
                 {t.updates.assetLabel}: <span className="mono">{info.assetName}</span>

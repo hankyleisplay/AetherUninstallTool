@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlaskConical, Info, Trash2 } from 'lucide-react';
+import { ArrowUpCircle, Download, FlaskConical, Info, Trash2, X } from 'lucide-react';
 import { AppInspector } from './components/AppInspector';
 import { AppTable } from './components/AppTable';
 import { BackupsLogsView } from './components/BackupsLogsView';
@@ -71,6 +71,8 @@ export function App() {
 
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateAutoStart, setUpdateAutoStart] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
 
@@ -159,6 +161,7 @@ export function App() {
         const info = await bridge.checkForUpdates();
         setUpdateInfo(info);
         if (info.hasUpdate) {
+          setUpdateBannerDismissed(false);
           setUpdateMessage(
             interpolate(tRef.current.updates.versionTransition, {
               current: info.currentVersion,
@@ -742,6 +745,51 @@ export function App() {
       />
 
       <main className="main-pane">
+        {updateInfo?.hasUpdate && !updateBannerDismissed && (
+          <div className="update-banner" role="status">
+            <div className="update-banner-copy">
+              <ArrowUpCircle size={16} aria-hidden="true" />
+              <span>
+                {interpolate(t.updates.bannerMessage, {
+                  current: updateInfo.currentVersion,
+                  latest: updateInfo.latestVersion,
+                })}
+              </span>
+            </div>
+            <div className="update-banner-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setUpdateAutoStart(false);
+                  setUpdateModalOpen(true);
+                }}
+              >
+                {t.updates.viewNotes}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setUpdateAutoStart(true);
+                  setUpdateModalOpen(true);
+                }}
+              >
+                <Download size={13} aria-hidden="true" />
+                <span>{t.updates.updateNow}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon btn-sm"
+                aria-label={t.updates.dismissBanner}
+                onClick={() => setUpdateBannerDismissed(true)}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {settings.dryRunMode && (
           <div className="mode-banner" role="status">
             <Info size={15} aria-hidden="true" />
@@ -860,7 +908,14 @@ export function App() {
                 checkingUpdates={checkingUpdates}
                 updateMessage={updateMessage}
                 onCheckUpdates={() => void handleCheckUpdates(false)}
-                onOpenUpdateModal={() => setUpdateModalOpen(true)}
+                onOpenUpdateModal={() => {
+                  setUpdateAutoStart(false);
+                  setUpdateModalOpen(true);
+                }}
+                onStartUpdateNow={() => {
+                  setUpdateAutoStart(true);
+                  setUpdateModalOpen(true);
+                }}
               />
             )}
           </div>
@@ -937,7 +992,12 @@ export function App() {
       <UpdateModal
         open={updateModalOpen}
         info={updateInfo}
-        onClose={() => setUpdateModalOpen(false)}
+        autoStart={updateAutoStart}
+        onAutoStartConsumed={() => setUpdateAutoStart(false)}
+        onClose={() => {
+          setUpdateAutoStart(false);
+          setUpdateModalOpen(false);
+        }}
       />
 
       <ToastRegion

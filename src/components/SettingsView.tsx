@@ -15,6 +15,7 @@ interface SettingsViewProps {
   updateMessage: string | null;
   onCheckUpdates: () => void;
   onOpenUpdateModal: () => void;
+  onStartUpdateNow?: () => void;
 }
 
 export function SettingsView({
@@ -29,6 +30,7 @@ export function SettingsView({
   updateMessage,
   onCheckUpdates,
   onOpenUpdateModal,
+  onStartUpdateNow,
 }: SettingsViewProps) {
   const { locale, setLocale, t } = useI18n();
 
@@ -122,14 +124,10 @@ export function SettingsView({
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={onOpenUpdateModal}
+                onClick={onStartUpdateNow ?? onOpenUpdateModal}
               >
                 <Download size={14} aria-hidden="true" />
-                <span>
-                  {interpolate(t.updates.sidebarBadge, {
-                    version: updateInfo.latestVersion,
-                  })}
-                </span>
+                <span>{t.updates.updateNow}</span>
               </button>
             )}
             <button

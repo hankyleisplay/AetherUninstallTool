@@ -47,10 +47,27 @@ pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
     }
 }
 
-/// Picks the best installer asset from a GitHub Release for the given OS.
-pub fn select_asset_for_platform<'a>(
+/// Returns true if the executable path appears to reside in Windows Program Files (typical MSI install).
+pub fn path_looks_like_program_files(path: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    norm.contains("/program files/") || norm.contains("/program files (x86)/")
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_prefers_msi() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|p| path_looks_like_program_files(&p))
+}
+
+/// Picks the best installer asset from a GitHub Release for the given OS and Windows channel preference.
+pub fn select_asset_for_platform_with_preference<'a>(
     assets: &'a [GitHubAsset],
     os: &str,
+    prefer_msi: bool,
 ) -> Option<&'a GitHubAsset> {
     let find_by = |predicate: &dyn Fn(&str) -> bool| {
         assets
@@ -59,15 +76,31 @@ pub fn select_asset_for_platform<'a>(
     };
 
     match os {
-        "windows" => find_by(&|n| n.ends_with("-setup.exe"))
-            .or_else(|| find_by(&|n| n.ends_with(".exe")))
-            .or_else(|| find_by(&|n| n.ends_with(".msi"))),
+        "windows" => {
+            if prefer_msi {
+                find_by(&|n| n.ends_with(".msi"))
+                    .or_else(|| find_by(&|n| n.ends_with("-setup.exe")))
+                    .or_else(|| find_by(&|n| n.ends_with(".exe")))
+            } else {
+                find_by(&|n| n.ends_with("-setup.exe"))
+                    .or_else(|| find_by(&|n| n.ends_with(".exe")))
+                    .or_else(|| find_by(&|n| n.ends_with(".msi")))
+            }
+        }
         "macos" => find_by(&|n| n.ends_with("_universal.dmg"))
             .or_else(|| find_by(&|n| n.ends_with(".dmg"))),
         "linux" => find_by(&|n| n.ends_with(".appimage"))
             .or_else(|| find_by(&|n| n.ends_with(".deb"))),
         _ => None,
     }
+}
+
+/// Picks the best installer asset from a GitHub Release for the given OS.
+pub fn select_asset_for_platform<'a>(
+    assets: &'a [GitHubAsset],
+    os: &str,
+) -> Option<&'a GitHubAsset> {
+    select_asset_for_platform_with_preference(assets, os, false)
 }
 
 /// Parses GitHub API asset digest string (`"sha256:<hex>"`) into lowercase hex.
@@ -86,7 +119,9 @@ pub fn extract_sha256_hex(digest: Option<&str>) -> Option<String> {
 
 fn is_allowed_download_url(url: &str) -> bool {
     let allowed_repo = format!("https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/");
-    url.starts_with(&allowed_repo) || url.starts_with("https://objects.githubusercontent.com/")
+    url.starts_with(&allowed_repo)
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
 }
 
 fn sanitize_asset_filename(name: &str) -> Result<String, AppError> {
@@ -99,6 +134,33 @@ fn sanitize_asset_filename(name: &str) -> Result<String, AppError> {
         return Err(AppError::InvalidInput("Invalid update asset name".to_string()));
     }
     Ok(trimmed.to_string())
+}
+
+/// Builds the Windows passive in-place upgrade command and arguments with automatic relaunch.
+pub fn build_windows_upgrade_command(dest_path: &Path) -> (String, Vec<String>) {
+    let file_path = dest_path.to_string_lossy().to_string();
+    let lower = file_path.to_ascii_lowercase();
+    if lower.ends_with(".msi") {
+        (
+            "msiexec.exe".to_string(),
+            vec![
+                "/i".to_string(),
+                file_path,
+                "/passive".to_string(),
+                "/norestart".to_string(),
+                "AUTOLAUNCHAPP=1".to_string(),
+            ],
+        )
+    } else {
+        (
+            file_path,
+            vec![
+                "/P".to_string(),
+                "/UPDATE".to_string(),
+                "/R".to_string(),
+            ],
+        )
+    }
 }
 
 /// Queries GitHub Releases API for the latest published version.
@@ -137,7 +199,12 @@ pub async fn check_for_updates() -> Result<UpdateInfo, AppError> {
         .trim_start_matches(['v', 'V'])
         .to_string();
     let has_update = is_newer_version(&current, &release.tag_name);
-    let chosen = select_asset_for_platform(&release.assets, std::env::consts::OS);
+    #[cfg(target_os = "windows")]
+    let prefer_msi = detect_windows_prefers_msi();
+    #[cfg(not(target_os = "windows"))]
+    let prefer_msi = false;
+    let chosen =
+        select_asset_for_platform_with_preference(&release.assets, std::env::consts::OS, prefer_msi);
 
     Ok(UpdateInfo {
         current_version: current,
@@ -262,23 +329,52 @@ fn launch_installer(app: &AppHandle, dest_path: &Path) -> Result<UpdateInstallRe
 
     #[cfg(target_os = "windows")]
     {
-        let spawned = if lower.ends_with(".msi") {
-            Command::new("msiexec").args(["/i", &file_path]).spawn()
-        } else {
-            Command::new(dest_path).spawn()
-        };
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let (prog, args) = build_windows_upgrade_command(dest_path);
+        let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_string());
+        let pid = std::process::id().to_string();
+
+        let waiter_script = concat!(
+            "$pidToWait = [int]$env:AETHER_UPDATE_PID; ",
+            "$file = $env:AETHER_UPDATE_FILE; ",
+            "$rawArgs = ConvertFrom-Json $env:AETHER_UPDATE_ARGS; ",
+            "try { $proc = Get-Process -Id $pidToWait -ErrorAction Stop; $null = $proc.WaitForExit(15000) } catch {}; ",
+            "Start-Sleep -Milliseconds 350; ",
+            "$argList = @($rawArgs | Where-Object { $null -ne $_ } | ForEach-Object { $s = [string]$_; if ($s -match '\\s') { '\"' + ($s -replace '\"', '\\\"') + '\"' } else { $s } }); ",
+            "if ($argList.Count -gt 0) { Start-Process -FilePath $file -ArgumentList $argList } else { Start-Process -FilePath $file }"
+        );
+
+        let spawned = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("AETHER_UPDATE_PID", pid)
+            .env("AETHER_UPDATE_FILE", &prog)
+            .env("AETHER_UPDATE_ARGS", args_json)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                waiter_script,
+            ])
+            .spawn()
+            .or_else(|_| Command::new(&prog).args(&args).spawn());
+
         spawned.map_err(|e| AppError::CommandFailed(format!("Failed to launch installer: {e}")))?;
 
         let handle = app.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(350));
             handle.exit(0);
         });
 
+        let _ = lower;
         return Ok(UpdateInstallResult {
             launched: true,
             file_path,
-            message: "Installer launched; closing app to apply update.".to_string(),
+            message: "In-place upgrade started; closing app to apply update and relaunch automatically.".to_string(),
             will_exit: true,
         });
     }
@@ -380,6 +476,18 @@ mod tests {
             "Aether.Uninstaller_0.2.0_x64-setup.exe"
         );
         assert_eq!(
+            select_asset_for_platform_with_preference(&assets, "windows", true)
+                .unwrap()
+                .name,
+            "Aether.Uninstaller_0.2.0_x64_en-US.msi"
+        );
+        assert_eq!(
+            select_asset_for_platform_with_preference(&assets, "windows", false)
+                .unwrap()
+                .name,
+            "Aether.Uninstaller_0.2.0_x64-setup.exe"
+        );
+        assert_eq!(
             select_asset_for_platform(&assets, "macos").unwrap().name,
             "Aether.Uninstaller_0.2.0_universal.dmg"
         );
@@ -390,6 +498,41 @@ mod tests {
         assert!(extract_sha256_hex(assets[3].digest.as_deref()).is_some());
         assert!(extract_sha256_hex(Some("sha256:short")).is_none());
         assert!(is_allowed_download_url(&assets[3].browser_download_url));
+        assert!(is_allowed_download_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123"
+        ));
         assert!(!is_allowed_download_url("https://evil.example.com/setup.exe"));
+    }
+
+    #[test]
+    fn detects_program_files_and_builds_windows_upgrade_commands() {
+        assert!(path_looks_like_program_files(Path::new(
+            r"C:\Program Files\Aether Uninstaller\aether-uninstall-tool.exe"
+        )));
+        assert!(path_looks_like_program_files(Path::new(
+            r"C:\Program Files (x86)\Aether Uninstaller\aether-uninstall-tool.exe"
+        )));
+        assert!(!path_looks_like_program_files(Path::new(
+            r"C:\Users\HANSON\AppData\Local\Aether Uninstaller\aether-uninstall-tool.exe"
+        )));
+
+        let exe_path = Path::new(r"C:\Temp\Aether.Uninstaller_0.4.3_x64-setup.exe");
+        let (exe_prog, exe_args) = build_windows_upgrade_command(exe_path);
+        assert_eq!(exe_prog, exe_path.to_string_lossy());
+        assert_eq!(exe_args, vec!["/P", "/UPDATE", "/R"]);
+
+        let msi_path = Path::new(r"C:\Temp\Aether.Uninstaller_0.4.3_x64_en-US.msi");
+        let (msi_prog, msi_args) = build_windows_upgrade_command(msi_path);
+        assert_eq!(msi_prog, "msiexec.exe");
+        assert_eq!(
+            msi_args,
+            vec![
+                "/i",
+                r"C:\Temp\Aether.Uninstaller_0.4.3_x64_en-US.msi",
+                "/passive",
+                "/norestart",
+                "AUTOLAUNCHAPP=1",
+            ]
+        );
     }
 }
