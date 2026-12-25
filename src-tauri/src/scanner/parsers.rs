@@ -858,12 +858,23 @@ fn collect_exe_search_dirs(dir: &Path) -> Vec<(PathBuf, bool)> {
             if nested_bin.is_dir() {
                 priority_subdirs.push((nested_bin, false));
             }
+        } else if let Ok(sub_entries) = fs::read_dir(&path) {
+            for sub in sub_entries.flatten() {
+                let sub_path = sub.path();
+                if !sub_path.is_dir() {
+                    continue;
+                }
+                let sub_name = sub.file_name().to_string_lossy().to_ascii_lowercase();
+                if matches!(sub_name.as_str(), "application" | "bin") {
+                    priority_subdirs.push((sub_path, false));
+                }
+            }
         }
     }
 
     dirs.extend(priority_subdirs);
     dirs.extend(other_subdirs);
-    dirs.truncate(33);
+    dirs.truncate(48);
     dirs
 }
 
@@ -1471,6 +1482,167 @@ pub fn is_self_app(
     false
 }
 
+/// Converts a standard MSI GUID (`{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`) into the
+/// 32-character packed uppercase hex ProductCode used under `Installer\Products\<packed>`.
+pub fn msi_guid_to_packed_product_code(guid: &str) -> Option<String> {
+    let cleaned = guid.trim().trim_start_matches('{').trim_end_matches('}');
+    let segments: Vec<&str> = cleaned.split('-').collect();
+    if segments.len() != 5 {
+        return None;
+    }
+    let expected = [8usize, 4, 4, 4, 12];
+    for (seg, len) in segments.iter().zip(expected.iter()) {
+        if seg.len() != *len || !seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+
+    let mut out = String::with_capacity(32);
+    for seg in &segments[..3] {
+        for ch in seg.chars().rev() {
+            out.push(ch.to_ascii_uppercase());
+        }
+    }
+    for seg in &segments[3..] {
+        let bytes = seg.as_bytes();
+        for pair in bytes.as_chunks::<2>().0 {
+            out.push((pair[1] as char).to_ascii_uppercase());
+            out.push((pair[0] as char).to_ascii_uppercase());
+        }
+    }
+    Some(out)
+}
+
+/// Matches an application display name against `(exe_stem_lower, resolved_exe_path)` pairs
+/// collected from Windows `App Paths` registry keys.
+pub fn match_app_path_exe<'a>(app_name: &str, app_paths: &'a [(String, String)]) -> Option<&'a str> {
+    const VENDOR_ONLY: &[&str] = &["microsoft", "google", "adobe", "apple", "mozilla", "oracle"];
+
+    let compact_name: String = app_name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let tokens = app_name_tokens(app_name);
+    let non_vendor_tokens: Vec<&String> = tokens
+        .iter()
+        .filter(|t| !VENDOR_ONLY.contains(&t.as_str()))
+        .collect();
+    let match_tokens: Vec<&str> = if non_vendor_tokens.is_empty() {
+        tokens.iter().map(|s| s.as_str()).collect()
+    } else {
+        non_vendor_tokens.into_iter().map(|s| s.as_str()).collect()
+    };
+
+    let mut best: Option<(u32, &'a str)> = None;
+    for (stem_raw, path) in app_paths {
+        let stem = stem_raw.trim().to_ascii_lowercase();
+        let exe_name = format!("{stem}.exe");
+        if stem.is_empty() || is_generic_windows_host(&exe_name) || is_excluded_exe_name(&exe_name)
+        {
+            continue;
+        }
+
+        let mut score = 0u32;
+        if !compact_name.is_empty() && stem == compact_name {
+            score = 1000;
+        } else {
+            for tok in &match_tokens {
+                if tok.len() >= 3 && stem == *tok {
+                    let candidate = if stem.len() >= 4 { 1000 } else { 900 };
+                    score = score.max(candidate);
+                }
+            }
+        }
+        if score < 900 {
+            continue;
+        }
+
+        let better = match best {
+            None => true,
+            Some((best_score, _)) => score > best_score,
+        };
+        if better {
+            best = Some((score, path.as_str()));
+        }
+    }
+
+    best.map(|(_, path)| path)
+}
+
+/// Checks targeted standard Windows install directories when an MSI entry omits `InstallLocation`
+/// (e.g., Google Chrome Enterprise MSI). Never performs a full-disk walk and never returns a dir.
+pub fn find_exe_in_standard_windows_dirs(
+    app_name: &str,
+    publisher: &str,
+    roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let lower_name = app_name.to_ascii_lowercase();
+    let mut chrome_rels: Vec<&str> = Vec::new();
+    if lower_name.contains("chrome") {
+        if lower_name.contains("canary") || lower_name.contains("sxs") {
+            chrome_rels.push("Google/Chrome SxS/Application/chrome.exe");
+        } else if lower_name.contains("beta") {
+            chrome_rels.push("Google/Chrome Beta/Application/chrome.exe");
+        } else if lower_name.contains("dev") {
+            chrome_rels.push("Google/Chrome Dev/Application/chrome.exe");
+        }
+        chrome_rels.push("Google/Chrome/Application/chrome.exe");
+    }
+
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for rel in &chrome_rels {
+            let candidate = join_relative_segments(root, rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let trimmed_name = app_name.trim();
+    if trimmed_name.is_empty() {
+        return None;
+    }
+    let pub_first = publisher
+        .split(|c: char| !c.is_alphanumeric())
+        .find(|s| s.len() >= 2)
+        .unwrap_or("");
+    let name_words: Vec<&str> = trimmed_name.split_whitespace().collect();
+    let tokens = app_name_tokens(trimmed_name);
+
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut candidate_dirs: Vec<PathBuf> = vec![root.join(trimmed_name)];
+        if !pub_first.is_empty() && name_words.len() >= 2 {
+            let remainder = if name_words[0].eq_ignore_ascii_case(pub_first) {
+                name_words[1..].join(" ")
+            } else {
+                trimmed_name.to_string()
+            };
+            let vendor_prod = root.join(pub_first).join(&remainder);
+            candidate_dirs.push(vendor_prod.join("Application"));
+            candidate_dirs.push(vendor_prod);
+        }
+        if tokens.len() >= 2 {
+            let tok_dir = root.join(&tokens[0]).join(&tokens[1]);
+            candidate_dirs.push(tok_dir.join("Application"));
+            candidate_dirs.push(tok_dir);
+        }
+        for dir in candidate_dirs {
+            if let Some(exe) = find_primary_exe_in_dir(&dir, trimmed_name) {
+                return Some(exe);
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,5 +2035,104 @@ Exec=/opt/wrong-action/bin
         assert!(!is_self_app("Aether Test Demo", Some("AetherTestDemo"), None, None, Some(exe_dir)));
         assert!(!is_self_app("Aether Broken Path Demo", Some("AetherBrokenDemo"), None, None, Some(exe_dir)));
         assert!(!is_self_app("Google Chrome", Some("com.google.Chrome"), Some("/opt/google/chrome"), None, Some(exe_dir)));
+    }
+
+    #[test]
+    fn converts_msi_guid_to_packed_product_code() {
+        assert_eq!(
+            msi_guid_to_packed_product_code("{12345678-9ABC-DEF0-1234-56789ABCDEF0}"),
+            Some("87654321CBA90FED21436587A9CBED0F".to_string())
+        );
+        assert_eq!(
+            msi_guid_to_packed_product_code("12345678-9abc-def0-1234-56789abcdef0"),
+            Some("87654321CBA90FED21436587A9CBED0F".to_string())
+        );
+        assert_eq!(msi_guid_to_packed_product_code("not-a-guid"), None);
+        assert_eq!(
+            msi_guid_to_packed_product_code("{12345678-9ABC-DEF0-1234-56789ABCDEZZ}"),
+            None
+        );
+    }
+
+    #[test]
+    fn finds_primary_exe_in_nested_application_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let google_dir = dir.path().join("Google");
+        let chrome_dir = google_dir.join("Chrome");
+        let app_dir = chrome_dir.join("Application");
+        fs::create_dir_all(&app_dir).unwrap();
+        let chrome_exe = app_dir.join("chrome.exe");
+        fs::write(&chrome_exe, b"MZfake").unwrap();
+
+        assert_eq!(
+            find_primary_exe_in_dir(&google_dir, "Google Chrome"),
+            Some(chrome_exe.clone())
+        );
+        assert_eq!(
+            find_primary_exe_in_dir(&chrome_dir, "Google Chrome"),
+            Some(chrome_exe)
+        );
+    }
+
+    #[test]
+    fn matches_app_path_exe_and_rejects_vendor_only_or_excluded() {
+        let app_paths = vec![
+            (
+                "chrome".to_string(),
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+            ),
+            (
+                "google".to_string(),
+                r"C:\Program Files\Google\Updater\google.exe".to_string(),
+            ),
+            (
+                "msiexec".to_string(),
+                r"C:\Windows\System32\msiexec.exe".to_string(),
+            ),
+            (
+                "uninstall".to_string(),
+                r"C:\Program Files\Foo\uninstall.exe".to_string(),
+            ),
+        ];
+
+        assert_eq!(
+            match_app_path_exe("Google Chrome", &app_paths),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        );
+        assert_eq!(match_app_path_exe("Google Update Helper", &app_paths), None);
+        assert_eq!(match_app_path_exe("msiexec tool", &app_paths), None);
+        assert_eq!(match_app_path_exe("Uninstall", &app_paths), None);
+    }
+
+    #[test]
+    fn finds_chrome_exe_in_standard_windows_dirs_without_install_location() {
+        let root = tempfile::TempDir::new().unwrap();
+        let chrome_exe = root
+            .path()
+            .join("Google")
+            .join("Chrome")
+            .join("Application")
+            .join("chrome.exe");
+        fs::create_dir_all(chrome_exe.parent().unwrap()).unwrap();
+        fs::write(&chrome_exe, b"MZfake").unwrap();
+
+        let beta_exe = root
+            .path()
+            .join("Google")
+            .join("Chrome Beta")
+            .join("Application")
+            .join("chrome.exe");
+        fs::create_dir_all(beta_exe.parent().unwrap()).unwrap();
+        fs::write(&beta_exe, b"MZfake").unwrap();
+
+        let roots = vec![root.path().to_path_buf()];
+        assert_eq!(
+            find_exe_in_standard_windows_dirs("Google Chrome", "Google LLC", &roots),
+            Some(chrome_exe)
+        );
+        assert_eq!(
+            find_exe_in_standard_windows_dirs("Google Chrome Beta", "Google LLC", &roots),
+            Some(beta_exe)
+        );
     }
 }

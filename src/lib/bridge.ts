@@ -507,7 +507,7 @@ export const bridge = {
     return {
       os: 'linux',
       arch: 'x86_64',
-      appVersion: '0.4.0',
+      appVersion: '0.4.1',
       backupDir: '~/.local/share/aetheruninstalltool/backups',
       logFile: '~/.local/share/aetheruninstalltool/logs.jsonl',
     };
@@ -841,8 +841,8 @@ export const bridge = {
     }
     await delay(100);
     return {
-      currentVersion: '0.4.0',
-      latestVersion: '0.4.0',
+      currentVersion: '0.4.1',
+      latestVersion: '0.4.1',
       hasUpdate: false,
       releaseNotes: '',
       releaseUrl: 'https://github.com/hankyleisplay/AetherUninstallTool/releases/latest',

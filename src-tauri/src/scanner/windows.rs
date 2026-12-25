@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -22,9 +22,10 @@ use crate::safety::{
 };
 use crate::scanner::home_dir;
 use crate::scanner::parsers::{
-    clean_x509_publisher, find_fallback_uninstaller_in_dir, find_ico_in_dir,
-    find_primary_exe_in_dir, is_generic_windows_host, is_guid_like, is_self_app, is_system_appx,
-    is_valid_appx_package_name, mirror_program_files_path, normalize_windows_path, parse_appx_json,
+    clean_x509_publisher, find_exe_in_standard_windows_dirs, find_fallback_uninstaller_in_dir,
+    find_ico_in_dir, find_primary_exe_in_dir, is_generic_windows_host, is_guid_like, is_self_app,
+    is_system_appx, is_valid_appx_package_name, match_app_path_exe, mirror_program_files_path,
+    msi_guid_to_packed_product_code, normalize_windows_path, parse_appx_json,
     parse_appx_manifest_xml, parse_uninstall_command, parse_windows_icon_path,
     parse_windows_install_date, resolve_appx_logo_file, resolve_windows_uninstaller_path,
     rewrite_msi_uninstall,
@@ -46,18 +47,137 @@ fn resolve_existing_file_or_mirror(raw: &str) -> Option<String> {
     mirror_program_files_path(raw).filter(|m| Path::new(m).is_file())
 }
 
+fn collect_standard_windows_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(val) = std::env::var_os(var) {
+            let p = PathBuf::from(val);
+            if !p.as_os_str().is_empty() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local_path = PathBuf::from(local);
+        if !local_path.as_os_str().is_empty() {
+            if !roots.contains(&local_path) {
+                roots.push(local_path.clone());
+            }
+            let programs = local_path.join("Programs");
+            if !roots.contains(&programs) {
+                roots.push(programs);
+            }
+        }
+    }
+    roots
+}
+
+fn load_windows_app_paths() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let sources = [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            KEY_READ | KEY_WOW64_64KEY,
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            KEY_READ,
+        ),
+    ];
+
+    for (hive, subkey_path, flags) in sources {
+        let root = RegKey::predef(hive);
+        let Ok(app_paths_key) = root.open_subkey_with_flags(subkey_path, flags) else {
+            continue;
+        };
+        for key_name in app_paths_key.enum_keys().flatten() {
+            let Ok(subkey) = app_paths_key.open_subkey_with_flags(&key_name, flags) else {
+                continue;
+            };
+            let Ok(raw_exe) = subkey.get_value::<String, _>("") else {
+                continue;
+            };
+            let normalized = normalize_windows_path(&raw_exe);
+            if normalized.is_empty() {
+                continue;
+            }
+            let Some(resolved) = resolve_existing_file_or_mirror(&normalized) else {
+                continue;
+            };
+            let stem = Path::new(&key_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&key_name)
+                .trim()
+                .to_ascii_lowercase();
+            if !stem.is_empty() {
+                out.push((stem, resolved));
+            }
+        }
+    }
+
+    out
+}
+
+fn lookup_msi_product_icon(entry_name: &str) -> Option<String> {
+    let packed = msi_guid_to_packed_product_code(entry_name)?;
+    let candidates = [
+        (
+            HKEY_LOCAL_MACHINE,
+            format!(r"SOFTWARE\Classes\Installer\Products\{packed}"),
+            KEY_READ | KEY_WOW64_64KEY,
+        ),
+        (
+            HKEY_CURRENT_USER,
+            format!(r"SOFTWARE\Microsoft\Installer\Products\{packed}"),
+            KEY_READ,
+        ),
+    ];
+
+    for (hive, subkey_path, flags) in candidates {
+        let root = RegKey::predef(hive);
+        let Ok(key) = root.open_subkey_with_flags(&subkey_path, flags) else {
+            continue;
+        };
+        let Ok(raw_icon) = key.get_value::<String, _>("ProductIcon") else {
+            continue;
+        };
+        let resolved = parse_windows_icon_path(&raw_icon)
+            .filter(|p| !is_generic_windows_host(p))
+            .and_then(|p| resolve_existing_file_or_mirror(&p));
+        if let Some(existing) = resolved {
+            return Some(existing);
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_registry_icon_source(
     display_icon_raw: &str,
+    entry_name: &str,
+    is_msi: bool,
     install_loc_opt: Option<&str>,
     display_name: &str,
+    publisher: &str,
     uninstaller_exe: Option<&str>,
     uninstaller_is_explicit: bool,
+    app_paths: &[(String, String)],
+    standard_roots: &[PathBuf],
 ) -> Option<String> {
-    if let Some(parsed) = parse_windows_icon_path(display_icon_raw) {
-        if !is_generic_windows_host(&parsed) {
-            if let Some(existing) = resolve_existing_file_or_mirror(&parsed) {
-                return Some(existing);
-            }
+    if let Some(existing) = parse_windows_icon_path(display_icon_raw)
+        .filter(|p| !is_generic_windows_host(p))
+        .and_then(|p| resolve_existing_file_or_mirror(&p))
+    {
+        return Some(existing);
+    }
+
+    if is_msi {
+        if let Some(msi_icon) = lookup_msi_product_icon(entry_name) {
+            return Some(msi_icon);
         }
     }
 
@@ -67,19 +187,13 @@ fn resolve_registry_icon_source(
             candidate_dirs.push(mirrored);
         }
         for dir in &candidate_dirs {
-            let p = Path::new(dir);
-            if p.is_dir() {
-                if let Some(exe) = find_primary_exe_in_dir(p, display_name) {
-                    return Some(exe.to_string_lossy().to_string());
-                }
+            if let Some(exe) = find_primary_exe_in_dir(Path::new(dir), display_name) {
+                return Some(exe.to_string_lossy().to_string());
             }
         }
         for dir in &candidate_dirs {
-            let p = Path::new(dir);
-            if p.is_dir() {
-                if let Some(ico) = find_ico_in_dir(p, display_name) {
-                    return Some(ico.to_string_lossy().to_string());
-                }
+            if let Some(ico) = find_ico_in_dir(Path::new(dir), display_name) {
+                return Some(ico.to_string_lossy().to_string());
             }
         }
     }
@@ -103,9 +217,18 @@ fn resolve_registry_icon_source(
         }
     }
 
+    if let Some(matched) = match_app_path_exe(display_name, app_paths) {
+        return Some(matched.to_string());
+    }
+
+    if let Some(exe) = find_exe_in_standard_windows_dirs(display_name, publisher, standard_roots) {
+        return Some(exe.to_string_lossy().to_string());
+    }
+
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_registry_uninstall_root(
     hive: HKEY,
     hive_label: &str,
@@ -113,7 +236,9 @@ fn read_registry_uninstall_root(
     flags: u32,
     include_system: bool,
     current_exe_dir: Option<&Path>,
-    seen: &mut HashSet<String>,
+    app_paths: &[(String, String)],
+    standard_roots: &[PathBuf],
+    seen: &mut HashMap<String, usize>,
     apps: &mut Vec<InstalledApp>,
 ) {
     let root = RegKey::predef(hive);
@@ -147,9 +272,6 @@ fn read_registry_uninstall_root(
             .get_value("DisplayVersion")
             .unwrap_or_else(|_| "0.0.0".to_string());
         let dedup_key = format!("{}|{}", display_name.to_ascii_lowercase(), version);
-        if !seen.insert(dedup_key) {
-            continue;
-        }
 
         let publisher: String = subkey
             .get_value("Publisher")
@@ -187,6 +309,45 @@ fn read_registry_uninstall_root(
             .as_deref()
             .map(|p| p.contains(['\\', '/']) && !is_generic_windows_host(p))
             .unwrap_or(false);
+
+        // Resolve real icon file (exe/ico/png/svg/ARPPRODUCTICON) — never assigns a directory path.
+        let icon_source = resolve_registry_icon_source(
+            &display_icon_raw,
+            &entry_name,
+            is_msi,
+            install_loc_opt.as_deref(),
+            &display_name,
+            &publisher,
+            uninstaller_exe.as_deref(),
+            uninstaller_is_explicit,
+            app_paths,
+            standard_roots,
+        );
+
+        let install_date = parse_windows_install_date(&install_date_raw);
+        // Use registry EstimatedSize directly to keep initial scan near-instant.
+        let size_bytes = (est_size_kb as u64) * 1024;
+
+        if let Some(&existing_idx) = seen.get(&dedup_key) {
+            let existing = &mut apps[existing_idx];
+            if existing.icon_source.is_none() && icon_source.is_some() {
+                existing.icon_source = icon_source;
+            }
+            if existing.install_location.is_none() && install_loc_opt.is_some() {
+                existing.install_location = install_loc_opt;
+            }
+            if existing.size_bytes == 0 && size_bytes > 0 {
+                existing.size_bytes = size_bytes;
+            }
+            if existing.install_date.is_none() && install_date.is_some() {
+                existing.install_date = install_date;
+            }
+            if existing.quiet_uninstall_command.is_none() && !quiet_uninstall.trim().is_empty() {
+                existing.quiet_uninstall_command = Some(quiet_uninstall);
+            }
+            continue;
+        }
+
         let uninstaller_exists = uninstaller_exe
             .as_deref()
             .map(|p| Path::new(p).is_file())
@@ -219,24 +380,13 @@ fn read_registry_uninstall_root(
             }
         }
 
-        // Resolve real icon file (exe/ico/png/svg) — never assigns a directory path.
-        let icon_source = resolve_registry_icon_source(
-            &display_icon_raw,
-            install_loc_opt.as_deref(),
-            &display_name,
-            uninstaller_exe.as_deref(),
-            uninstaller_is_explicit,
-        );
-
-        // Use registry EstimatedSize directly to keep initial scan near-instant.
-        let size_bytes = (est_size_kb as u64) * 1024;
-
+        seen.insert(dedup_key, apps.len());
         apps.push(InstalledApp {
             id: format!("winreg:{full_reg_key}"),
             name: display_name,
             publisher,
             version,
-            install_date: parse_windows_install_date(&install_date_raw),
+            install_date,
             size_bytes,
             source: if is_msi {
                 AppSource::Msi
@@ -268,7 +418,9 @@ fn read_registry_uninstall_root(
 
 fn scan_registry_apps(include_system: bool, current_exe_dir: Option<&Path>) -> Vec<InstalledApp> {
     let mut apps = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
+    let app_paths = load_windows_app_paths();
+    let standard_roots = collect_standard_windows_roots();
 
     let paths = [
         (
@@ -299,6 +451,8 @@ fn scan_registry_apps(include_system: bool, current_exe_dir: Option<&Path>) -> V
             flags,
             include_system,
             current_exe_dir,
+            &app_paths,
+            &standard_roots,
             &mut seen,
             &mut apps,
         );
