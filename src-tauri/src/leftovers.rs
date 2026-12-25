@@ -427,8 +427,8 @@ mod tests {
     fn excludes_self_app_dirs_and_never_default_selects_fuzzy_matches() {
         let temp = TempDir::new().unwrap();
         let home = temp.path().join("home");
-        let local = home.join("AppData/Local");
-        let roaming = home.join("AppData/Roaming");
+        let local = home.join("AppData").join("Local");
+        let roaming = home.join("AppData").join("Roaming");
         for dir in [
             local.join("AetherTestDemo"),
             roaming.join("AetherTestDemo"),
@@ -436,7 +436,7 @@ mod tests {
             local.join("AetherBrokenDemo"),
             local.join("com.hankyleisplay.aetheruninstalltool"),
             local.join("Aether Uninstaller"),
-            local.join("hankyleisplay/AetherUninstallTool"),
+            local.join("hankyleisplay").join("AetherUninstallTool"),
         ] {
             fs::create_dir_all(dir).unwrap();
         }
@@ -461,28 +461,30 @@ mod tests {
         let demo_app = sample_app("Aether Test Demo", "Aether Test Lab", Some("AetherTestDemo"));
         let results = scan_directory_candidates(&roots, &demo_app, Some(&home));
 
-        let find_by_suffix = |suffix: &str| {
-            let expected = home.join(suffix).to_string_lossy().to_string();
-            results.iter().find(|item| item.path == expected)
+        let find_by_parts = |parts: &[&str]| {
+            let expected = parts.iter().fold(home.clone(), |acc, p| acc.join(p));
+            results.iter().find(|item| Path::new(&item.path) == expected)
         };
 
-        let local_demo = find_by_suffix("AppData/Local/AetherTestDemo")
+        let local_demo = find_by_parts(&["AppData", "Local", "AetherTestDemo"])
             .expect("Local/AetherTestDemo should match");
         assert!(local_demo.selected_by_default);
 
-        let roaming_demo = find_by_suffix("AppData/Roaming/AetherTestDemo")
+        let roaming_demo = find_by_parts(&["AppData", "Roaming", "AetherTestDemo"])
             .expect("Roaming/AetherTestDemo should match");
         assert!(roaming_demo.selected_by_default);
 
-        let cache_demo = find_by_suffix("AppData/Local/AetherTestDemoCache")
+        let cache_demo = find_by_parts(&["AppData", "Local", "AetherTestDemoCache"])
             .expect("Local/AetherTestDemoCache should match as fuzzy");
         assert!(cache_demo.reason.contains("Application name match"));
         assert!(!cache_demo.selected_by_default);
 
-        assert!(find_by_suffix("AppData/Local/AetherBrokenDemo").is_none());
-        assert!(find_by_suffix("AppData/Local/com.hankyleisplay.aetheruninstalltool").is_none());
-        assert!(find_by_suffix("AppData/Local/Aether Uninstaller").is_none());
-        assert!(find_by_suffix("AppData/Local/hankyleisplay/AetherUninstallTool").is_none());
+        assert!(find_by_parts(&["AppData", "Local", "AetherBrokenDemo"]).is_none());
+        assert!(find_by_parts(&["AppData", "Local", "com.hankyleisplay.aetheruninstalltool"]).is_none());
+        assert!(find_by_parts(&["AppData", "Local", "Aether Uninstaller"]).is_none());
+        assert!(
+            find_by_parts(&["AppData", "Local", "hankyleisplay", "AetherUninstallTool"]).is_none()
+        );
 
         // Even an app whose name overlaps with Aether Uninstaller MUST NOT match self folders
         let helper_app = sample_app("Aether Uninstaller Helper", "hankyleisplay", None);
