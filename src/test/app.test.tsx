@@ -276,4 +276,155 @@ describe('AetherUninstallTool UI', () => {
       );
     });
   });
+
+  it('uses Recommended Mode for Windows Win32 uninstall, hides irrelevant package-manager options, shows single safety warning when backup/trash disabled, and persists preferences', async () => {
+    const { container } = render(
+      <I18nProvider>
+        <App />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      expect(within(screen.getByRole('list')).getByText('Obsidian')).toBeInTheDocument();
+    });
+
+    fireEvent.click(within(screen.getByRole('list')).getByText('Obsidian'));
+    const inspector = container.querySelector('aside.inspector-drawer') as HTMLElement;
+    fireEvent.click(within(inspector).getByRole('button', { name: '解除安裝' }));
+
+    const modal = screen.getByText('確認解除安裝').closest('dialog') as HTMLElement;
+    expect(modal).toBeTruthy();
+
+    // Single target card shows Obsidian info ONCE without duplicating title + row
+    expect(within(modal).getAllByText('Obsidian')).toHaveLength(1);
+    expect(modal).toHaveTextContent('Win32 · 1.7.7');
+    expect(modal).toHaveTextContent(
+      '將以推薦方式解除安裝：先建立安全備份、殘留檔優先移至資源回收筒，完成後自動掃描殘留檔案。',
+    );
+    expect(within(modal).getByRole('button', { name: '取消' })).toBeInTheDocument();
+    expect(within(modal).getByRole('button', { name: '開始解除安裝' })).toBeInTheDocument();
+
+    // Default view MUST NOT leak package-manager names, technical flags, or collapsed options
+    for (const forbidden of [
+      'APT',
+      'Snap',
+      'Flatpak',
+      'Homebrew',
+      '/qn',
+      '--noninteractive',
+      'AppImage',
+      '.app',
+      '靜默解除安裝',
+      '同時移除套件設定檔',
+    ]) {
+      expect(modal.textContent).not.toContain(forbidden);
+    }
+
+    // Expand Advanced Options -> reveals Silent uninstall + warning, still hides Purge config for Win32
+    const toggleBtn = within(modal).getByRole('button', { name: /進階選項/ });
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+
+    expect(within(modal).getByText('靜默解除安裝')).toBeInTheDocument();
+    expect(within(modal).getByText(/可能不會顯示/)).toBeInTheDocument();
+    expect(within(modal).queryByText('同時移除套件設定檔')).not.toBeInTheDocument();
+    for (const forbiddenPkg of ['APT', 'Snap', 'Flatpak', 'Homebrew']) {
+      expect(modal.textContent).not.toContain(forbiddenPkg);
+    }
+
+    // Disabling backup shows a single safety warning
+    const backupCheckbox = within(modal).getByLabelText(/建立安全還原備份/) as HTMLInputElement;
+    expect(backupCheckbox.checked).toBe(true);
+    fireEvent.click(backupCheckbox);
+    await waitFor(() => {
+      expect(within(modal).getByRole('alert')).toHaveTextContent('您已關閉「安全備份」');
+    });
+
+    // Also disabling Trash updates to a single consolidated warning (NOT two stacked alerts)
+    const trashCheckbox = within(modal).getByLabelText(/優先移至資源回收筒/) as HTMLInputElement;
+    expect(trashCheckbox.checked).toBe(true);
+    fireEvent.click(trashCheckbox);
+    await waitFor(() => {
+      const alerts = within(modal).getAllByRole('alert');
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toHaveTextContent('您已關閉「安全備份」與「移至資源回收筒」');
+    });
+
+    // Close and reopen -> Advanced Options collapses again, but disabled preferences persist
+    fireEvent.click(within(modal).getByRole('button', { name: '取消' }));
+    await waitFor(() => {
+      expect(screen.queryByText('確認解除安裝')).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(within(inspector).getByRole('button', { name: '解除安裝' }));
+    const reopenedModal = screen.getByText('確認解除安裝').closest('dialog') as HTMLElement;
+    const reopenedToggle = within(reopenedModal).getByRole('button', { name: /進階選項/ });
+    expect(reopenedToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(within(reopenedModal).getByRole('alert')).toHaveTextContent(
+      '您已關閉「安全備份」與「移至資源回收筒」',
+    );
+
+    fireEvent.click(reopenedToggle);
+    expect(
+      (within(reopenedModal).getByLabelText(/建立安全還原備份/) as HTMLInputElement).checked,
+    ).toBe(false);
+    expect(
+      (within(reopenedModal).getByLabelText(/優先移至資源回收筒/) as HTMLInputElement).checked,
+    ).toBe(false);
+
+    // One-click reset restores Recommended Mode and clears warning
+    fireEvent.click(within(reopenedModal).getByRole('button', { name: '恢復推薦設定' }));
+    await waitFor(() => {
+      expect(within(reopenedModal).queryByRole('alert')).not.toBeInTheDocument();
+      expect(reopenedModal).toHaveTextContent(
+        '將以推薦方式解除安裝：先建立安全備份、殘留檔優先移至資源回收筒，完成後自動掃描殘留檔案。',
+      );
+    });
+  });
+
+  it('shows purge config option for Flatpak apps inside Advanced Options and unified summary for batch uninstall', async () => {
+    const { container } = render(
+      <I18nProvider>
+        <App />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      expect(within(screen.getByRole('list')).getByText('Blender')).toBeInTheDocument();
+    });
+
+    // Flatpak app (Blender) exposes purge option only inside expanded Advanced Options
+    fireEvent.click(within(screen.getByRole('list')).getByText('Blender'));
+    const inspector = container.querySelector('aside.inspector-drawer') as HTMLElement;
+    fireEvent.click(within(inspector).getByRole('button', { name: '解除安裝' }));
+
+    const singleModal = screen.getByText('確認解除安裝').closest('dialog') as HTMLElement;
+    expect(within(singleModal).queryByText('同時移除套件設定檔')).not.toBeInTheDocument();
+    fireEvent.click(within(singleModal).getByRole('button', { name: /進階選項/ }));
+    expect(within(singleModal).getByText('同時移除套件設定檔')).toBeInTheDocument();
+    expect(singleModal).toHaveTextContent('Flatpak');
+
+    fireEvent.click(within(singleModal).getByRole('button', { name: '取消' }));
+    fireEvent.click(within(inspector).getByRole('button', { name: '關閉詳情面板' }));
+
+    // Batch uninstall displays "N 個程式 · 共 X" with unified recommended summary
+    fireEvent.click(screen.getByRole('button', { name: '批次選取' }));
+    const listEl = screen.getByRole('list');
+    const items = within(listEl).getAllByRole('listitem');
+    const obsidianRow = items.find((el) => el.getAttribute('data-app-id') === 'win32:obsidian')!;
+    const chromeRow = items.find((el) => el.getAttribute('data-app-id') === 'win32:chrome')!;
+
+    fireEvent.click(obsidianRow.querySelector('input[type="checkbox"]')!);
+    fireEvent.click(chromeRow.querySelector('input[type="checkbox"]')!);
+
+    fireEvent.click(screen.getByRole('button', { name: /批次解除安裝/ }));
+
+    const batchModal = screen.getByText('確認批次解除安裝').closest('dialog') as HTMLElement;
+    expect(batchModal).toHaveTextContent(/2 個程式 · 共 /);
+    expect(batchModal).toHaveTextContent(
+      '將以推薦方式解除安裝：先建立安全備份、可回收檔案優先移至資源回收筒。',
+    );
+    expect(batchModal.textContent).not.toContain('同時移除套件設定檔');
+  });
 });

@@ -16,6 +16,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify release notes file
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          NOTES_FILE="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ ! -f "$NOTES_FILE" ]; then
+            echo "Error: Release notes file '$NOTES_FILE' not found. Add release notes before tagging." >&2
+            exit 1
+          fi
+          if [ -z "$(tr -d '[:space:]' < "$NOTES_FILE")" ]; then
+            echo "Error: Release notes file '$NOTES_FILE' is empty." >&2
+            exit 1
+          fi
+          echo "Verified release notes: $NOTES_FILE ($(wc -c < "$NOTES_FILE") bytes)"
       - uses: pnpm/action-setup@v4
         with:
           version: 12
@@ -118,6 +132,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          NOTES_FILE="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ ! -f "$NOTES_FILE" ]; then
+            echo "Error: Release notes file '$NOTES_FILE' not found! Refusing to publish release without notes." >&2
+            exit 1
+          fi
+          if [ -z "$(tr -d '[:space:]' < "$NOTES_FILE")" ]; then
+            echo "Error: Release notes file '$NOTES_FILE' is empty! Refusing to publish blank release." >&2
+            exit 1
+          fi
           mapfile -t ASSETS < <(find release-artifacts -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) | sort)
           if [ "${#ASSETS[@]}" -eq 0 ]; then
             echo "No release assets found!" >&2
@@ -125,10 +148,12 @@ jobs:
           fi
           printf 'Uploading assets:\n'
           printf ' - %s\n' "${ASSETS[@]}"
+          printf 'Using release notes: %s\n' "${NOTES_FILE}"
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" "${ASSETS[@]}" --clobber
+            gh release edit "${GITHUB_REF_NAME}" --notes-file "${NOTES_FILE}"
           else
             gh release create "${GITHUB_REF_NAME}" "${ASSETS[@]}" \
               --title "Aether Uninstaller ${GITHUB_REF_NAME}" \
-              --generate-notes
+              --notes-file "${NOTES_FILE}"
           fi

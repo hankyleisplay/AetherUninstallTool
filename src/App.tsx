@@ -940,7 +940,9 @@ export function App() {
 
       <UninstallModal
         apps={uninstallTargets}
+        icons={icons}
         settings={settings}
+        onUpdateSettings={(next) => void handleUpdateSettings(next)}
         onClose={() => setUninstallTargets(null)}
         onSwitchToForceRemove={(app) => {
           setUninstallTargets(null);

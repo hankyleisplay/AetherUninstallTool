@@ -773,6 +773,171 @@
     cursor: pointer;
   }
 
+  .option-warning {
+    font-size: 11.5px;
+    color: var(--caution);
+    margin-block-start: 2px;
+  }
+
+  /* Uninstall Modal Recommended Mode */
+  .uninstall-target-card {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-color);
+    background-color: var(--bg-canvas);
+  }
+
+  .uninstall-target-info {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .uninstall-target-name {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .uninstall-target-meta {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .uninstall-target-size {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .uninstall-batch-card {
+    display: flex;
+    flex-direction: column;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-color);
+    background-color: var(--bg-canvas);
+    overflow: hidden;
+  }
+
+  .uninstall-batch-header {
+    padding: 11px 14px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    background-color: var(--bg-subtle);
+    border-block-end: 1px solid var(--border-color);
+  }
+
+  .uninstall-batch-list {
+    display: flex;
+    flex-direction: column;
+    max-block-size: 180px;
+    overflow-y: auto;
+  }
+
+  .uninstall-batch-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 14px;
+  }
+
+  .uninstall-batch-item + .uninstall-batch-item {
+    border-block-start: 1px solid var(--border-color);
+  }
+
+  .uninstall-summary-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-color);
+    background-color: var(--bg-subtle);
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+
+  .uninstall-summary-card > svg {
+    flex-shrink: 0;
+    margin-block-start: 2px;
+    color: var(--accent);
+  }
+
+  .advanced-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .advanced-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    inline-size: 100%;
+    min-block-size: 36px;
+    padding: 6px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-color);
+    background-color: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: start;
+  }
+
+  .advanced-toggle:hover {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .advanced-toggle.open {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+
+  .advanced-chevron {
+    margin-inline-start: auto;
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .advanced-chevron.open {
+    transform: rotate(180deg);
+  }
+
+  .advanced-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    animation: aether-panel-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .advanced-panel-actions {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  @keyframes aether-panel-in {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
   /* Leftover List */
   .leftover-group {
     display: flex;
@@ -1521,7 +1686,9 @@
     .custom-select-chevron,
     .custom-select-menu,
     .custom-progress-fill,
-    .custom-progress-indeterminate {
+    .custom-progress-indeterminate,
+    .advanced-chevron,
+    .advanced-panel {
       transition: none;
       animation: none;
     }
