@@ -2,25 +2,27 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use walkdir::WalkDir;
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+use winreg::enums::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+};
 use winreg::{RegKey, HKEY};
 
 use crate::error::AppError;
 use crate::leftovers::{scan_directory_candidates, SearchRoot};
 use crate::models::{
     AppSource, FailedItemError, InstalledApp, LeftoverItem, LeftoverKind, RiskLevel,
-    UninstallOptions, UninstallResult,
+    UninstallOptions, UninstallResult, UninstallStage, UninstallWaitStatus,
 };
+use crate::process_wait::{wait_for_spawned_process, VerificationOutcome};
 use crate::safety::{
     compute_path_size, delete_path_safely, validate_deletable_path, validate_registry_key,
 };
-use crate::scanner::home_dir;
 use crate::scanner::parsers::{
     clean_x509_publisher, find_exe_in_standard_windows_dirs, find_fallback_uninstaller_in_dir,
     find_ico_in_dir, find_primary_exe_in_dir, is_generic_windows_host, is_guid_like, is_self_app,
@@ -29,6 +31,10 @@ use crate::scanner::parsers::{
     parse_appx_manifest_xml, parse_uninstall_command, parse_windows_icon_path,
     parse_windows_install_date, resolve_appx_logo_file, resolve_windows_uninstaller_path,
     rewrite_msi_uninstall,
+};
+use crate::scanner::{
+    capture_pre_uninstall_snapshot, home_dir, is_app_removed, verify_uninstall_completion,
+    UninstallObserver,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -653,6 +659,62 @@ fn resolve_command_invocation(
     Ok((clean_prog, args))
 }
 
+pub fn registry_key_exists_fast(key: &str) -> bool {
+    let trimmed = key.trim();
+    let (hive, rest) = if let Some(s) = trimmed
+        .strip_prefix("HKEY_LOCAL_MACHINE\\")
+        .or_else(|| trimmed.strip_prefix("HKLM\\"))
+        .or_else(|| trimmed.strip_prefix("hkey_local_machine\\"))
+        .or_else(|| trimmed.strip_prefix("hklm\\"))
+    {
+        (HKEY_LOCAL_MACHINE, s)
+    } else if let Some(s) = trimmed
+        .strip_prefix("HKEY_CURRENT_USER\\")
+        .or_else(|| trimmed.strip_prefix("HKCU\\"))
+        .or_else(|| trimmed.strip_prefix("hkey_current_user\\"))
+        .or_else(|| trimmed.strip_prefix("hkcu\\"))
+    {
+        (HKEY_CURRENT_USER, s)
+    } else {
+        return registry_key_exists(trimmed);
+    };
+
+    let root = RegKey::predef(hive);
+    if root
+        .open_subkey_with_flags(rest, KEY_READ | KEY_WOW64_64KEY)
+        .is_ok()
+    {
+        return true;
+    }
+    if hive == HKEY_LOCAL_MACHINE
+        && !rest.to_ascii_lowercase().contains("wow6432node\\")
+        && root
+            .open_subkey_with_flags(rest, KEY_READ | KEY_WOW64_32KEY)
+            .is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+pub fn appx_package_exists(pkg_full_name: &str) -> bool {
+    if !is_valid_appx_package_name(pkg_full_name) {
+        return false;
+    }
+    hidden_command("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "if (Get-AppxPackage -Package '{pkg_full_name}' -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
+            ),
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 fn run_elevated_powershell(
     exec_prog: &str,
     exec_args: &[String],
@@ -674,9 +736,79 @@ fn run_elevated_powershell(
     .output()
 }
 
+fn spawn_elevated_powershell_for_uninstall(
+    exec_prog: &str,
+    exec_args: &[String],
+    working_dir: Option<&Path>,
+) -> std::io::Result<Child> {
+    let args_json = serde_json::to_string(exec_args).unwrap_or_else(|_| "[]".to_string());
+    let mut cmd = hidden_command("powershell");
+    cmd.env("AETHER_UNINST_PROG", exec_prog)
+        .env("AETHER_UNINST_ARGS", args_json)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(wd) = working_dir {
+        cmd.current_dir(wd);
+    }
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$p = $env:AETHER_UNINST_PROG; $raw = ConvertFrom-Json $env:AETHER_UNINST_ARGS; $a = @($raw | Where-Object { $null -ne $_ }); if ($a.Count -gt 0) { $proc = Start-Process -FilePath $p -ArgumentList $a -Verb RunAs -PassThru } else { $proc = Start-Process -FilePath $p -Verb RunAs -PassThru }; if (-not $proc) { exit 1 }; [Console]::Out.WriteLine(\"AETHER_ELEVATED_PID:$($proc.Id)\"); [Console]::Out.Flush(); $proc.WaitForExit(); exit $proc.ExitCode",
+    ])
+    .spawn()
+}
+
+fn finalize_wait_verification(
+    app: &InstalledApp,
+    pre_snap: &crate::scanner::PreUninstallSnapshot,
+    observer: &mut UninstallObserver<'_>,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+) -> UninstallResult {
+    match verify_uninstall_completion(app, pre_snap, observer) {
+        VerificationOutcome::Verified => UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: true,
+            exit_code,
+            message: format!("Successfully uninstalled {}", app.name),
+            stdout,
+            stderr,
+            dry_run: false,
+            wait_status: UninstallWaitStatus::Verified,
+        },
+        VerificationOutcome::TimedOut => UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: false,
+            exit_code,
+            message: "Uninstaller exited, but the app still appears installed after 60s"
+                .to_string(),
+            stdout,
+            stderr,
+            dry_run: false,
+            wait_status: UninstallWaitStatus::TimedOut,
+        },
+        VerificationOutcome::Cancelled => UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: false,
+            exit_code,
+            message: "Waiting cancelled by user; uninstaller continues in background".to_string(),
+            stdout,
+            stderr,
+            dry_run: false,
+            wait_status: UninstallWaitStatus::CancelledByUser,
+        },
+    }
+}
+
 pub fn uninstall_single_app(
     app: &InstalledApp,
     options: &UninstallOptions,
+    observer: &mut UninstallObserver<'_>,
 ) -> Result<UninstallResult, AppError> {
     if options.dry_run {
         return Ok(UninstallResult {
@@ -688,8 +820,12 @@ pub fn uninstall_single_app(
             stdout: String::new(),
             stderr: String::new(),
             dry_run: true,
+            wait_status: UninstallWaitStatus::NotApplicable,
         });
     }
+
+    let pre_snap = capture_pre_uninstall_snapshot(app);
+    (observer.on_progress)(UninstallStage::Launching, 0, 0, 0);
 
     if app.source == AppSource::Appx {
         let Some(pkg) = app.bundle_or_package_id.as_deref() else {
@@ -698,32 +834,58 @@ pub fn uninstall_single_app(
         if !is_valid_appx_package_name(pkg) {
             return Err(AppError::InvalidInput("Invalid Appx package name".to_string()));
         }
-        let output = hidden_command("powershell")
+        let child = hidden_command("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
                 &format!("Remove-AppxPackage -Package '{pkg}'"),
             ])
-            .output()?;
-        let success = output.status.success();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let wait_res = wait_for_spawned_process(child, observer.cancel, false, |active, elapsed| {
+            (observer.on_progress)(UninstallStage::WaitingForProcess, active, elapsed, 0);
+        });
+        if wait_res.cancelled {
+            return Ok(UninstallResult {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                success: false,
+                exit_code: None,
+                message: "Waiting cancelled by user; uninstaller continues in background"
+                    .to_string(),
+                stdout: String::new(),
+                stderr: String::new(),
+                dry_run: false,
+                wait_status: UninstallWaitStatus::CancelledByUser,
+            });
+        }
+        if wait_res.exit_code == Some(0) || is_app_removed(app, &pre_snap) {
+            return Ok(finalize_wait_verification(
+                app,
+                &pre_snap,
+                observer,
+                wait_res.exit_code,
+                wait_res.stdout,
+                wait_res.stderr,
+            ));
+        }
         return Ok(UninstallResult {
             app_id: app.id.clone(),
             app_name: app.name.clone(),
-            success,
-            exit_code: output.status.code(),
-            message: if success {
-                format!("Successfully uninstalled {}", app.name)
-            } else if !stderr.is_empty() {
-                stderr.clone()
+            success: false,
+            exit_code: wait_res.exit_code,
+            message: if !wait_res.stderr.is_empty() {
+                wait_res.stderr.clone()
             } else {
-                format!("Remove-AppxPackage exited with status {:?}", output.status.code())
+                format!("Remove-AppxPackage exited with status {:?}", wait_res.exit_code)
             },
-            stdout,
-            stderr,
+            stdout: wait_res.stdout,
+            stderr: wait_res.stderr,
             dry_run: false,
+            wait_status: UninstallWaitStatus::NotApplicable,
         });
     }
 
@@ -787,6 +949,7 @@ pub fn uninstall_single_app(
                 stdout: String::new(),
                 stderr: String::new(),
                 dry_run: false,
+                wait_status: UninstallWaitStatus::NotApplicable,
             });
         }
     }
@@ -828,16 +991,19 @@ pub fn uninstall_single_app(
     } else {
         Command::new(&exec_prog)
     };
-    command.args(&exec_args);
+    command
+        .args(&exec_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if let Some(wd) = working_dir {
         command.current_dir(wd);
     }
 
-    let output = match command.output() {
-        Ok(out) => out,
+    let (child, capture_elevated_pid) = match command.spawn() {
+        Ok(c) => (c, false),
         Err(err) if err.raw_os_error() == Some(740) => {
-            match run_elevated_powershell(&exec_prog, &exec_args, working_dir) {
-                Ok(out) => out,
+            match spawn_elevated_powershell_for_uninstall(&exec_prog, &exec_args, working_dir) {
+                Ok(c) => (c, true),
                 Err(elev_err) => {
                     return Ok(UninstallResult {
                         app_id: app.id.clone(),
@@ -848,6 +1014,7 @@ pub fn uninstall_single_app(
                         stdout: String::new(),
                         stderr: elev_err.to_string(),
                         dry_run: false,
+                        wait_status: UninstallWaitStatus::NotApplicable,
                     });
                 }
             }
@@ -865,35 +1032,63 @@ pub fn uninstall_single_app(
                 stdout: String::new(),
                 stderr: err.to_string(),
                 dry_run: false,
+                wait_status: UninstallWaitStatus::NotApplicable,
             });
         }
         Err(err) => return Err(AppError::from(err)),
     };
 
-    let success = output.status.success();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let message = if success {
-        format!("Successfully uninstalled {}", app.name)
-    } else if let Some(first_line) = stderr.lines().find(|l| !l.trim().is_empty()) {
-        format!(
-            "Uninstaller exited with status {:?}: {}",
-            output.status.code(),
-            first_line.trim()
-        )
-    } else {
-        format!("Uninstaller exited with status {:?}", output.status.code())
-    };
-    Ok(UninstallResult {
-        app_id: app.id.clone(),
-        app_name: app.name.clone(),
-        success,
-        exit_code: output.status.code(),
-        message,
-        stdout,
-        stderr,
-        dry_run: false,
-    })
+    let wait_res =
+        wait_for_spawned_process(child, observer.cancel, capture_elevated_pid, |active, elapsed| {
+            (observer.on_progress)(UninstallStage::WaitingForProcess, active, elapsed, 0);
+        });
+
+    if wait_res.cancelled {
+        return Ok(UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: false,
+            exit_code: None,
+            message: "Waiting cancelled by user; uninstaller continues in background".to_string(),
+            stdout: String::new(),
+            stderr: String::new(),
+            dry_run: false,
+            wait_status: UninstallWaitStatus::CancelledByUser,
+        });
+    }
+
+    let exit_ok = matches!(wait_res.exit_code, Some(0) | Some(3010));
+    if !exit_ok && !is_app_removed(app, &pre_snap) {
+        let message = if let Some(first_line) = wait_res.stderr.lines().find(|l| !l.trim().is_empty()) {
+            format!(
+                "Uninstaller exited with status {:?}: {}",
+                wait_res.exit_code,
+                first_line.trim()
+            )
+        } else {
+            format!("Uninstaller exited with status {:?}", wait_res.exit_code)
+        };
+        return Ok(UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: false,
+            exit_code: wait_res.exit_code,
+            message,
+            stdout: wait_res.stdout,
+            stderr: wait_res.stderr,
+            dry_run: false,
+            wait_status: UninstallWaitStatus::NotApplicable,
+        });
+    }
+
+    Ok(finalize_wait_verification(
+        app,
+        &pre_snap,
+        observer,
+        wait_res.exit_code,
+        wait_res.stdout,
+        wait_res.stderr,
+    ))
 }
 
 fn registry_key_exists(key: &str) -> bool {

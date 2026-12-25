@@ -4,13 +4,15 @@ pub mod error;
 pub mod icons;
 pub mod leftovers;
 pub mod models;
+pub mod process_wait;
 pub mod safety;
 pub mod scanner;
 pub mod storage;
 pub mod updater;
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use commands::AppState;
 use storage::StorageManager;
@@ -24,6 +26,7 @@ pub fn run() {
         .manage(AppState {
             storage,
             icon_cache: Mutex::new(HashMap::new()),
+            uninstall_cancel: Arc::new(AtomicBool::new(false)),
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_system_info,
@@ -32,6 +35,8 @@ pub fn run() {
             commands::scan_leftovers,
             commands::uninstall_app,
             commands::batch_uninstall,
+            commands::cancel_uninstall_wait,
+            commands::wait_for_uninstall_completion,
             commands::clean_leftovers,
             commands::force_remove_app,
             commands::remove_broken_entries,

@@ -1,17 +1,21 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::error::AppError;
 use crate::leftovers::{scan_directory_candidates, SearchRoot};
 use crate::models::{
     AppSource, FailedItemError, InstalledApp, LeftoverItem, LeftoverKind, RiskLevel,
-    UninstallOptions, UninstallResult,
+    UninstallOptions, UninstallResult, UninstallStage, UninstallWaitStatus,
 };
+use crate::process_wait::{wait_for_spawned_process, VerificationOutcome};
 use crate::safety::delete_path_safely;
 use crate::scanner::parsers::{is_self_app, parse_info_plist_bytes};
-use crate::scanner::{dir_size_bounded, home_dir};
+use crate::scanner::{
+    capture_pre_uninstall_snapshot, dir_size_bounded, home_dir, is_app_removed,
+    verify_uninstall_completion, UninstallObserver,
+};
 
 fn list_brew_casks() -> HashSet<String> {
     let Ok(out) = Command::new("brew").args(["list", "--cask"]).output() else {
@@ -246,9 +250,57 @@ pub fn scan_app_leftovers(app: &InstalledApp) -> Result<Vec<LeftoverItem>, AppEr
     Ok(scan_directory_candidates(&roots, app, Some(&home)))
 }
 
+fn finalize_wait_verification(
+    app: &InstalledApp,
+    pre_snap: &crate::scanner::PreUninstallSnapshot,
+    observer: &mut UninstallObserver<'_>,
+    exit_code: Option<i32>,
+    success_message: String,
+    stdout: String,
+    stderr: String,
+) -> UninstallResult {
+    match verify_uninstall_completion(app, pre_snap, observer) {
+        VerificationOutcome::Verified => UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: true,
+            exit_code,
+            message: success_message,
+            stdout,
+            stderr,
+            dry_run: false,
+            wait_status: UninstallWaitStatus::Verified,
+        },
+        VerificationOutcome::TimedOut => UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: false,
+            exit_code,
+            message: "Uninstaller exited, but the app still appears installed after 60s"
+                .to_string(),
+            stdout,
+            stderr,
+            dry_run: false,
+            wait_status: UninstallWaitStatus::TimedOut,
+        },
+        VerificationOutcome::Cancelled => UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: false,
+            exit_code,
+            message: "Waiting cancelled by user; uninstaller continues in background".to_string(),
+            stdout,
+            stderr,
+            dry_run: false,
+            wait_status: UninstallWaitStatus::CancelledByUser,
+        },
+    }
+}
+
 pub fn uninstall_single_app(
     app: &InstalledApp,
     options: &UninstallOptions,
+    observer: &mut UninstallObserver<'_>,
 ) -> Result<UninstallResult, AppError> {
     if options.dry_run {
         return Ok(UninstallResult {
@@ -260,8 +312,12 @@ pub fn uninstall_single_app(
             stdout: String::new(),
             stderr: String::new(),
             dry_run: true,
+            wait_status: UninstallWaitStatus::NotApplicable,
         });
     }
+
+    let pre_snap = capture_pre_uninstall_snapshot(app);
+    (observer.on_progress)(UninstallStage::Launching, 0, 0, 0);
 
     if app.source == AppSource::HomebrewCask {
         let cask = app.name.to_ascii_lowercase().replace(' ', "-");
@@ -270,22 +326,50 @@ pub fn uninstall_single_app(
         if options.purge_config {
             cmd.arg("--zap");
         }
-        cmd.arg(&cask);
-        let output = cmd.output()?;
-        let success = output.status.success();
+        cmd.arg(&cask).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = cmd.spawn()?;
+        let wait_res = wait_for_spawned_process(child, observer.cancel, false, |active, elapsed| {
+            (observer.on_progress)(UninstallStage::WaitingForProcess, active, elapsed, 0);
+        });
+        if wait_res.cancelled {
+            return Ok(UninstallResult {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                success: false,
+                exit_code: None,
+                message: "Waiting cancelled by user; uninstaller continues in background"
+                    .to_string(),
+                stdout: String::new(),
+                stderr: String::new(),
+                dry_run: false,
+                wait_status: UninstallWaitStatus::CancelledByUser,
+            });
+        }
+        if wait_res.exit_code == Some(0) || is_app_removed(app, &pre_snap) {
+            return Ok(finalize_wait_verification(
+                app,
+                &pre_snap,
+                observer,
+                wait_res.exit_code,
+                format!("Successfully uninstalled Homebrew cask {cask}"),
+                wait_res.stdout,
+                wait_res.stderr,
+            ));
+        }
         return Ok(UninstallResult {
             app_id: app.id.clone(),
             app_name: app.name.clone(),
-            success,
-            exit_code: output.status.code(),
-            message: if success {
-                format!("Successfully uninstalled Homebrew cask {cask}")
+            success: false,
+            exit_code: wait_res.exit_code,
+            message: if !wait_res.stderr.is_empty() {
+                wait_res.stderr.clone()
             } else {
-                String::from_utf8_lossy(&output.stderr).trim().to_string()
+                format!("Homebrew exited with status {:?}", wait_res.exit_code)
             },
-            stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            stdout: wait_res.stdout,
+            stderr: wait_res.stderr,
             dry_run: false,
+            wait_status: UninstallWaitStatus::NotApplicable,
         });
     }
 
@@ -298,16 +382,15 @@ pub fn uninstall_single_app(
         false,
         home_dir().as_deref(),
     )?;
-    Ok(UninstallResult {
-        app_id: app.id.clone(),
-        app_name: app.name.clone(),
-        success: true,
-        exit_code: Some(0),
-        message: format!("Moved {} to Trash", app.name),
-        stdout: String::new(),
-        stderr: String::new(),
-        dry_run: false,
-    })
+    Ok(finalize_wait_verification(
+        app,
+        &pre_snap,
+        observer,
+        Some(0),
+        format!("Moved {} to Trash", app.name),
+        String::new(),
+        String::new(),
+    ))
 }
 
 pub fn force_remove_platform_entry(

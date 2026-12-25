@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../App';
 import { I18nProvider } from '../i18n';
 import { bridge, resetMockBridgeState } from '../lib/bridge';
@@ -426,5 +426,175 @@ describe('AetherUninstallTool UI', () => {
       '將以推薦方式解除安裝：先建立安全備份、可回收檔案優先移至資源回收筒。',
     );
     expect(batchModal.textContent).not.toContain('同時移除套件設定檔');
+  });
+
+  it('shows waiting progress during uninstall and supports non-destructive cancel wait without opening leftovers', async () => {
+    const progressRef: {
+      handler: ((evt: {
+        appId: string;
+        appName: string;
+        stage: 'launching' | 'waitingForProcess' | 'verifyingRemoval' | 'settling';
+        currentIndex: number;
+        totalCount: number;
+        activeProcesses: number;
+        elapsedSecs: number;
+        timeoutSecs: number;
+      }) => void) | null;
+    } = { handler: null };
+
+    vi.spyOn(bridge, 'onUninstallProgress').mockImplementation(async (handler) => {
+      progressRef.handler = handler;
+      return () => {};
+    });
+
+    let resolveUninstall!: (value: {
+      appId: string;
+      appName: string;
+      success: boolean;
+      exitCode: number | null;
+      message: string;
+      stdout: string;
+      stderr: string;
+      dryRun: boolean;
+      waitStatus: 'cancelledByUser';
+    }) => void;
+
+    vi.spyOn(bridge, 'uninstallApp').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveUninstall = resolve;
+        }),
+    );
+
+    const cancelSpy = vi.spyOn(bridge, 'cancelUninstallWait').mockImplementation(async () => {
+      resolveUninstall({
+        appId: 'win32:obsidian',
+        appName: 'Obsidian',
+        success: false,
+        exitCode: null,
+        message: 'Waiting cancelled by user; uninstaller continues in background',
+        stdout: '',
+        stderr: '',
+        dryRun: false,
+        waitStatus: 'cancelledByUser',
+      });
+    });
+
+    const scanSpy = vi.spyOn(bridge, 'scanLeftovers');
+
+    const { container } = render(
+      <I18nProvider>
+        <App />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      expect(within(screen.getByRole('list')).getByText('Obsidian')).toBeInTheDocument();
+    });
+
+    fireEvent.click(within(screen.getByRole('list')).getByText('Obsidian'));
+    const inspector = container.querySelector('aside.inspector-drawer') as HTMLElement;
+    fireEvent.click(within(inspector).getByRole('button', { name: '解除安裝' }));
+
+    const modal = screen.getByText('確認解除安裝').closest('dialog') as HTMLElement;
+    fireEvent.click(within(modal).getByRole('button', { name: '開始解除安裝' }));
+
+    await waitFor(() => {
+      expect(within(modal).getByText('正在等待解除安裝完成…')).toBeInTheDocument();
+      expect(within(modal).getByRole('button', { name: '取消等待' })).toBeInTheDocument();
+    });
+
+    act(() => {
+      progressRef.handler?.({
+        appId: 'win32:obsidian',
+        appName: 'Obsidian',
+        stage: 'waitingForProcess',
+        currentIndex: 1,
+        totalCount: 1,
+        activeProcesses: 2,
+        elapsedSecs: 4,
+        timeoutSecs: 0,
+      });
+    });
+
+    await waitFor(() => {
+      expect(within(modal).getByText('偵測到 2 個相關程序執行中 · 已等待 4 秒')).toBeInTheDocument();
+    });
+
+    expect(
+      within(modal).getByText('取消只會停止等待，不會中斷解除安裝程式本身'),
+    ).toBeInTheDocument();
+
+    fireEvent.click(within(modal).getByRole('button', { name: '取消等待' }));
+
+    await waitFor(() => {
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(within(modal).getByText('已停止等待解除安裝')).toBeInTheDocument();
+    });
+
+    // Leftover scan MUST NOT start automatically when wait was cancelled
+    expect(scanSpy).not.toHaveBeenCalled();
+    expect(within(screen.getByRole('list')).getByText('Obsidian')).toBeInTheDocument();
+  });
+
+  it('prompts user when verification times out and supports Continue Waiting before scanning leftovers', async () => {
+    vi.spyOn(bridge, 'uninstallApp').mockResolvedValue({
+      appId: 'win32:obsidian',
+      appName: 'Obsidian',
+      success: false,
+      exitCode: 0,
+      message: 'Uninstaller exited, but the app still appears installed after 60s',
+      stdout: '',
+      stderr: '',
+      dryRun: false,
+      waitStatus: 'timedOut',
+    });
+
+    const waitAgainSpy = vi
+      .spyOn(bridge, 'waitForUninstallCompletion')
+      .mockResolvedValue({
+        appId: 'win32:obsidian',
+        appName: 'Obsidian',
+        success: true,
+        exitCode: 0,
+        message: 'Successfully uninstalled Obsidian',
+        stdout: '',
+        stderr: '',
+        dryRun: false,
+        waitStatus: 'verified',
+      });
+
+    const { container } = render(
+      <I18nProvider>
+        <App />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      expect(within(screen.getByRole('list')).getByText('Obsidian')).toBeInTheDocument();
+    });
+
+    fireEvent.click(within(screen.getByRole('list')).getByText('Obsidian'));
+    const inspector = container.querySelector('aside.inspector-drawer') as HTMLElement;
+    fireEvent.click(within(inspector).getByRole('button', { name: '解除安裝' }));
+
+    const modal = screen.getByText('確認解除安裝').closest('dialog') as HTMLElement;
+    fireEvent.click(within(modal).getByRole('button', { name: '開始解除安裝' }));
+
+    await waitFor(() => {
+      expect(within(modal).getByText('解除安裝可能尚未完成')).toBeInTheDocument();
+      expect(within(modal).getByRole('button', { name: '繼續等待' })).toBeInTheDocument();
+      expect(within(modal).getByRole('button', { name: '先掃描殘留' })).toBeInTheDocument();
+    });
+
+    // Leftover modal must NOT be open yet on timeout
+    expect(screen.queryByText(/深度殘留掃描 — Obsidian/)).not.toBeInTheDocument();
+
+    fireEvent.click(within(modal).getByRole('button', { name: '繼續等待' }));
+
+    await waitFor(() => {
+      expect(waitAgainSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/深度殘留掃描 — Obsidian/)).toBeInTheDocument();
+    });
   });
 });

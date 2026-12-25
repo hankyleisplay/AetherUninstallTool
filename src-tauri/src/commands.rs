@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
@@ -14,17 +15,47 @@ use crate::models::{
     AppSettings, BackupRecord, BatchUninstallResult, CleanLeftoversRequest, CleanLeftoversResult,
     DemoSandboxResult, FailedItemError, ForceRemoveRequest, ForceRemoveResult, IconRequest,
     InstalledApp, LeftoverItem, OperationAction, OperationLogEntry, OperationStatus,
-    RestoreBackupResult, SystemInfo, UninstallOptions, UninstallResult, UpdateInfo,
-    UpdateInstallResult,
+    RestoreBackupResult, SystemInfo, UninstallOptions, UninstallProgressEvent, UninstallResult,
+    UninstallStage, UninstallWaitStatus, UpdateInfo, UpdateInstallResult,
 };
+use crate::process_wait::VerificationOutcome;
 use crate::safety::{create_backup_snapshot, restore_backup_snapshot};
-use crate::scanner;
+use crate::scanner::{
+    self, capture_pre_uninstall_snapshot, verify_uninstall_completion, UninstallObserver,
+};
 use crate::storage::StorageManager;
 use crate::updater;
 
 pub struct AppState {
     pub storage: StorageManager,
     pub icon_cache: Mutex<HashMap<String, Option<String>>>,
+    pub uninstall_cancel: Arc<AtomicBool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_uninstall_progress(
+    app_handle: &AppHandle,
+    app: &InstalledApp,
+    current_index: usize,
+    total_count: usize,
+    stage: UninstallStage,
+    active_processes: usize,
+    elapsed_secs: u64,
+    timeout_secs: u64,
+) {
+    let _ = app_handle.emit(
+        "uninstall-progress",
+        UninstallProgressEvent {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            stage,
+            current_index,
+            total_count,
+            active_processes,
+            elapsed_secs,
+            timeout_secs,
+        },
+    );
 }
 
 async fn run_blocking<T, F>(task: F) -> Result<T, AppError>
@@ -111,12 +142,108 @@ pub async fn scan_leftovers(app: InstalledApp) -> Result<Vec<LeftoverItem>, AppE
 }
 
 #[tauri::command]
+pub fn cancel_uninstall_wait(state: State<'_, AppState>) {
+    state.uninstall_cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub async fn wait_for_uninstall_completion(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    app: InstalledApp,
+) -> Result<UninstallResult, AppError> {
+    let storage = state.storage.clone();
+    let cancel = state.uninstall_cancel.clone();
+    cancel.store(false, Ordering::SeqCst);
+
+    run_blocking(move || {
+        let snap = capture_pre_uninstall_snapshot(&app);
+        let mut on_progress = |stage, active_processes, elapsed_secs, timeout_secs| {
+            emit_uninstall_progress(
+                &app_handle,
+                &app,
+                1,
+                1,
+                stage,
+                active_processes,
+                elapsed_secs,
+                timeout_secs,
+            );
+        };
+        let mut observer = UninstallObserver {
+            cancel: &cancel,
+            on_progress: &mut on_progress,
+        };
+
+        let outcome = verify_uninstall_completion(&app, &snap, &mut observer);
+        let result = match outcome {
+            VerificationOutcome::Verified => UninstallResult {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                success: true,
+                exit_code: Some(0),
+                message: format!("Successfully uninstalled {}", app.name),
+                stdout: String::new(),
+                stderr: String::new(),
+                dry_run: false,
+                wait_status: UninstallWaitStatus::Verified,
+            },
+            VerificationOutcome::TimedOut => UninstallResult {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                success: false,
+                exit_code: None,
+                message: "Uninstaller exited, but the app still appears installed after 60s"
+                    .to_string(),
+                stdout: String::new(),
+                stderr: String::new(),
+                dry_run: false,
+                wait_status: UninstallWaitStatus::TimedOut,
+            },
+            VerificationOutcome::Cancelled => UninstallResult {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                success: false,
+                exit_code: None,
+                message: "Waiting cancelled by user; uninstaller continues in background"
+                    .to_string(),
+                stdout: String::new(),
+                stderr: String::new(),
+                dry_run: false,
+                wait_status: UninstallWaitStatus::CancelledByUser,
+            },
+        };
+
+        if result.wait_status == UninstallWaitStatus::Verified {
+            let _ = storage.append_log(&OperationLogEntry {
+                id: Uuid::new_v4().to_string(),
+                timestamp: Utc::now().to_rfc3339(),
+                action: OperationAction::Uninstall,
+                app_name: app.name.clone(),
+                status: OperationStatus::Success,
+                freed_bytes: app.size_bytes,
+                item_count: 1,
+                backup_id: None,
+                message: result.message.clone(),
+            });
+        }
+
+        Ok(result)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn uninstall_app(
+    app_handle: AppHandle,
     state: State<'_, AppState>,
     app: InstalledApp,
     options: UninstallOptions,
 ) -> Result<UninstallResult, AppError> {
     let storage = state.storage.clone();
+    let cancel = state.uninstall_cancel.clone();
+    cancel.store(false, Ordering::SeqCst);
+
     run_blocking(move || {
         let current_exe_dir = std::env::current_exe()
             .ok()
@@ -155,9 +282,31 @@ pub async fn uninstall_app(
             }
         }
 
-        let result = scanner::uninstall_single_app(&app, &options)?;
+        let mut on_progress = |stage, active_processes, elapsed_secs, timeout_secs| {
+            emit_uninstall_progress(
+                &app_handle,
+                &app,
+                1,
+                1,
+                stage,
+                active_processes,
+                elapsed_secs,
+                timeout_secs,
+            );
+        };
+        let mut observer = UninstallObserver {
+            cancel: &cancel,
+            on_progress: &mut on_progress,
+        };
+
+        let result = scanner::uninstall_single_app(&app, &options, &mut observer)?;
         let status = if options.dry_run {
             OperationStatus::Simulated
+        } else if matches!(
+            result.wait_status,
+            UninstallWaitStatus::TimedOut | UninstallWaitStatus::CancelledByUser
+        ) {
+            OperationStatus::Partial
         } else if result.success {
             OperationStatus::Success
         } else {
@@ -183,6 +332,7 @@ pub async fn uninstall_app(
 
 #[tauri::command]
 pub async fn batch_uninstall(
+    app_handle: AppHandle,
     state: State<'_, AppState>,
     apps: Vec<InstalledApp>,
     options: UninstallOptions,
@@ -191,15 +341,43 @@ pub async fn batch_uninstall(
         return Err(AppError::InvalidInput("No applications selected".to_string()));
     }
     let storage = state.storage.clone();
+    let cancel = state.uninstall_cancel.clone();
+    cancel.store(false, Ordering::SeqCst);
+
     run_blocking(move || {
         let mut results = Vec::with_capacity(apps.len());
         let mut succeeded = 0usize;
         let mut failed = 0usize;
         let mut freed_bytes = 0u64;
+        let total_count = apps.len();
 
-        for app in &apps {
-            match scanner::uninstall_single_app(app, &options) {
+        for (idx, app) in apps.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut on_progress = |stage, active_processes, elapsed_secs, timeout_secs| {
+                emit_uninstall_progress(
+                    &app_handle,
+                    app,
+                    idx + 1,
+                    total_count,
+                    stage,
+                    active_processes,
+                    elapsed_secs,
+                    timeout_secs,
+                );
+            };
+            let mut observer = UninstallObserver {
+                cancel: &cancel,
+                on_progress: &mut on_progress,
+            };
+
+            match scanner::uninstall_single_app(app, &options, &mut observer) {
                 Ok(res) => {
+                    let stop_batch = matches!(
+                        res.wait_status,
+                        UninstallWaitStatus::CancelledByUser | UninstallWaitStatus::TimedOut
+                    );
                     if res.success {
                         succeeded += 1;
                         freed_bytes += app.size_bytes;
@@ -207,6 +385,9 @@ pub async fn batch_uninstall(
                         failed += 1;
                     }
                     results.push(res);
+                    if stop_batch {
+                        break;
+                    }
                 }
                 Err(err) => {
                     failed += 1;
@@ -219,6 +400,7 @@ pub async fn batch_uninstall(
                         stdout: String::new(),
                         stderr: String::new(),
                         dry_run: options.dry_run,
+                        wait_status: UninstallWaitStatus::NotApplicable,
                     });
                 }
             }
@@ -226,7 +408,7 @@ pub async fn batch_uninstall(
 
         let status = if options.dry_run {
             OperationStatus::Simulated
-        } else if failed == 0 {
+        } else if failed == 0 && results.len() == total_count {
             OperationStatus::Success
         } else if succeeded > 0 {
             OperationStatus::Partial

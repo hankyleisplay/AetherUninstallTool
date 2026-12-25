@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Info,
+  Loader2,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
@@ -17,6 +18,7 @@ import type {
   AppSettings,
   AppSource,
   InstalledApp,
+  UninstallProgressEvent,
   UninstallResult,
 } from '../types';
 import { AppIcon } from './AppIcon';
@@ -72,6 +74,8 @@ interface UninstallModalProps {
   onSwitchToForceRemove?: (app: InstalledApp) => void;
 }
 
+type ModalPhase = 'confirm' | 'running' | 'timeout' | 'cancelled' | 'done';
+
 export function UninstallModal({
   apps,
   icons,
@@ -93,7 +97,9 @@ export function UninstallModal({
   const [createBackup, setCreateBackup] = useState(settings.autoBackup);
   const [autoScan, setAutoScan] = useState(settings.autoScanLeftovers);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [phase, setPhase] = useState<'confirm' | 'running' | 'done'>('confirm');
+  const [phase, setPhase] = useState<ModalPhase>('confirm');
+  const [progress, setProgress] = useState<UninstallProgressEvent | null>(null);
+  const [cancellingWait, setCancellingWait] = useState(false);
   const [results, setResults] = useState<UninstallResult[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -113,6 +119,8 @@ export function UninstallModal({
       setAutoScan(settings.autoScanLeftovers);
       setAdvancedOpen(false);
       setPhase('confirm');
+      setProgress(null);
+      setCancellingWait(false);
       setResults([]);
       setErrorMsg(null);
       if (!dialog.open && typeof dialog.showModal === 'function') {
@@ -123,6 +131,29 @@ export function UninstallModal({
     }
     prevTargetKeyRef.current = targetKey;
   }, [targetKey, settings.preferTrash, settings.autoBackup, settings.autoScanLeftovers]);
+
+  useEffect(() => {
+    if (!targetKey) {
+      return;
+    }
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void bridge.onUninstallProgress((evt) => {
+      if (active) {
+        setProgress(evt);
+      }
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [targetKey]);
 
   if (!apps || apps.length === 0) {
     return <dialog ref={dialogRef} className="modal" aria-labelledby={titleId} />;
@@ -224,8 +255,42 @@ export function UninstallModal({
     });
   };
 
+  const formatError = (err: unknown): string => {
+    if (err instanceof Error) {
+      return err.message;
+    }
+    if (typeof err === 'object' && err && 'message' in err) {
+      return String((err as { message: unknown }).message);
+    }
+    return String(err);
+  };
+
+  const applySingleResult = (res: UninstallResult, dryRun: boolean) => {
+    setResults([res]);
+    setCancellingWait(false);
+    setProgress(null);
+
+    if (res.waitStatus === 'timedOut') {
+      setPhase('timeout');
+      return;
+    }
+    if (res.waitStatus === 'cancelledByUser') {
+      setPhase('cancelled');
+      return;
+    }
+
+    setPhase('done');
+    if (res.success && !dryRun) {
+      onCompleted([singleApp.id], singleApp, effectiveAutoScan);
+    } else {
+      onCompleted([], null, false);
+    }
+  };
+
   const handleRun = async () => {
     setPhase('running');
+    setProgress(null);
+    setCancellingWait(false);
     setErrorMsg(null);
     const options = {
       silent: effectiveSilent,
@@ -238,16 +303,12 @@ export function UninstallModal({
     try {
       if (isSingle) {
         const res = await bridge.uninstallApp(singleApp, options);
-        setResults([res]);
-        setPhase('done');
-        if (res.success && !options.dryRun) {
-          onCompleted([singleApp.id], singleApp, effectiveAutoScan);
-        } else {
-          onCompleted([], null, false);
-        }
+        applySingleResult(res, options.dryRun);
       } else {
         const batch = await bridge.batchUninstall(apps, options);
         setResults(batch.results);
+        setCancellingWait(false);
+        setProgress(null);
         setPhase('done');
         const removed = options.dryRun
           ? []
@@ -255,16 +316,68 @@ export function UninstallModal({
         onCompleted(removed, null, false);
       }
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : typeof err === 'object' && err && 'message' in err
-            ? String((err as { message: unknown }).message)
-            : String(err);
-      setErrorMsg(msg);
+      setCancellingWait(false);
+      setProgress(null);
+      setErrorMsg(formatError(err));
       setPhase('confirm');
     }
   };
+
+  const handleCancelWait = async () => {
+    setCancellingWait(true);
+    try {
+      await bridge.cancelUninstallWait();
+    } catch {
+      // Keep UI responsive; command result will still settle
+    }
+  };
+
+  const handleContinueWaiting = async () => {
+    setPhase('running');
+    setProgress({
+      appId: singleApp.id,
+      appName: singleApp.name,
+      stage: 'verifyingRemoval',
+      currentIndex: 1,
+      totalCount: 1,
+      activeProcesses: 0,
+      elapsedSecs: 0,
+      timeoutSecs: 60,
+    });
+    setCancellingWait(false);
+    setErrorMsg(null);
+    try {
+      const res = await bridge.waitForUninstallCompletion(singleApp);
+      applySingleResult(res, false);
+    } catch (err) {
+      setCancellingWait(false);
+      setProgress(null);
+      setErrorMsg(formatError(err));
+      setPhase('timeout');
+    }
+  };
+
+  const stageTitle =
+    progress?.stage === 'launching'
+      ? t.uninstallModal.launchingTitle
+      : progress?.stage === 'settling'
+        ? t.uninstallModal.settlingTitle
+        : progress?.stage === 'verifyingRemoval'
+          ? t.uninstallModal.verifyingTitle
+          : t.uninstallModal.waitingTitle;
+
+  const stageDetail =
+    progress?.stage === 'waitingForProcess'
+      ? interpolate(t.uninstallModal.waitingProcesses, {
+          count: Math.max(1, progress.activeProcesses),
+          secs: progress.elapsedSecs,
+        })
+      : progress?.stage === 'verifyingRemoval'
+        ? interpolate(t.uninstallModal.verifyingDetail, {
+            elapsed: progress.elapsedSecs,
+            timeout: progress.timeoutSecs || 60,
+          })
+        : null;
 
   return (
     <dialog
@@ -520,8 +633,42 @@ export function UninstallModal({
 
         {phase === 'running' && (
           <div className="progress-block">
-            <p className="option-title">{t.uninstallModal.progressLabel}</p>
-            <CustomProgress ariaLabel={t.uninstallModal.progressLabel} />
+            <div className="wait-status-header" role="status" aria-live="polite">
+              <Loader2 size={16} className="spin" aria-hidden="true" />
+              <span className="option-title">{stageTitle}</span>
+            </div>
+            {progress && progress.totalCount > 1 && (
+              <p className="wait-status-detail tabular">
+                {interpolate(t.uninstallModal.batchProgress, {
+                  current: progress.currentIndex,
+                  total: progress.totalCount,
+                  name: progress.appName,
+                })}
+              </p>
+            )}
+            {stageDetail && (
+              <p className="wait-status-detail tabular">{stageDetail}</p>
+            )}
+            <CustomProgress ariaLabel={stageTitle} />
+            <p className="wait-hint">{t.uninstallModal.waitingHint}</p>
+          </div>
+        )}
+
+        {(phase === 'timeout' || phase === 'cancelled') && (
+          <div className="callout caution" role="alert">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <div>
+              <div style={{ fontWeight: 600 }}>
+                {phase === 'timeout'
+                  ? t.uninstallModal.timeoutTitle
+                  : t.uninstallModal.cancelledTitle}
+              </div>
+              <div style={{ marginTop: 4 }}>
+                {phase === 'timeout'
+                  ? t.uninstallModal.timeoutDesc
+                  : t.uninstallModal.cancelledDesc}
+              </div>
+            </div>
           </div>
         )}
 
@@ -542,29 +689,54 @@ export function UninstallModal({
             </div>
 
             <div className="result-list">
-              {results.map((r) => (
-                <div key={r.appId} className="result-row">
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 600 }}>{r.appName}</div>
-                    <div className="app-sub">{r.message}</div>
-                  </div>
-                  <span
-                    className={`badge ${r.dryRun ? 'badge-caution' : r.success ? 'badge-safe' : 'badge-danger'}`}
-                  >
-                    {r.dryRun
-                      ? t.uninstallModal.statusSim
+              {results.map((r) => {
+                const isTimedOut = r.waitStatus === 'timedOut';
+                const isCancelled = r.waitStatus === 'cancelledByUser';
+                const badgeClass = r.dryRun || isTimedOut || isCancelled
+                  ? 'badge-caution'
+                  : r.success
+                    ? 'badge-safe'
+                    : 'badge-danger';
+                const badgeText = r.dryRun
+                  ? t.uninstallModal.statusSim
+                  : isTimedOut
+                    ? t.uninstallModal.statusPending
+                    : isCancelled
+                      ? t.uninstallModal.statusCancelled
                       : r.success
                         ? t.uninstallModal.statusOk
-                        : t.uninstallModal.statusFail}
-                  </span>
-                </div>
-              ))}
+                        : t.uninstallModal.statusFail;
+                return (
+                  <div key={r.appId} className="result-row">
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 600 }}>{r.appName}</div>
+                      <div className="app-sub">{r.message}</div>
+                    </div>
+                    <span className={`badge ${badgeClass}`}>{badgeText}</span>
+                  </div>
+                );
+              })}
             </div>
           </>
         )}
       </div>
 
       <div className="modal-footer">
+        {phase === 'running' && (
+          <>
+            <span className="modal-footer-meta">
+              {t.uninstallModal.cancelWaitHint}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              disabled={cancellingWait}
+              onClick={() => void handleCancelWait()}
+            >
+              {cancellingWait ? t.uninstallModal.cancellingWait : t.uninstallModal.cancelWait}
+            </button>
+          </>
+        )}
         {phase === 'done' && !isSingle && (
           <span className="modal-footer-meta">
             {interpolate(t.uninstallModal.batchSummary, {
@@ -590,6 +762,36 @@ export function UninstallModal({
             >
               {t.uninstallModal.confirm}
             </button>
+          </>
+        )}
+        {(phase === 'timeout' || phase === 'cancelled') && (
+          <>
+            <button
+              type="button"
+              className="btn"
+              onClick={onClose}
+            >
+              {t.uninstallModal.close}
+            </button>
+            {isSingle && (
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onCompleted([], singleApp, true)}
+                >
+                  {t.uninstallModal.scanNow}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  autoFocus
+                  onClick={() => void handleContinueWaiting()}
+                >
+                  {t.uninstallModal.continueWaiting}
+                </button>
+              </>
+            )}
           </>
         )}
         {phase === 'done' && (

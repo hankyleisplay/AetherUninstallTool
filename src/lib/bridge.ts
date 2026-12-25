@@ -16,6 +16,7 @@ import type {
   RestoreBackupResult,
   SystemInfo,
   UninstallOptions,
+  UninstallProgressEvent,
   UninstallResult,
   UpdateDownloadProgress,
   UpdateInfo,
@@ -507,7 +508,7 @@ export const bridge = {
     return {
       os: 'linux',
       arch: 'x86_64',
-      appVersion: '0.4.4',
+      appVersion: '0.4.5',
       backupDir: '~/.local/share/aetheruninstalltool/backups',
       logFile: '~/.local/share/aetheruninstalltool/logs.jsonl',
     };
@@ -564,6 +565,7 @@ export const bridge = {
       stdout: '',
       stderr: '',
       dryRun: options.dryRun,
+      waitStatus: options.dryRun ? 'notApplicable' : 'verified',
     };
     pushMockLog({
       action: 'uninstall',
@@ -575,6 +577,41 @@ export const bridge = {
       message: res.message,
     });
     return res;
+  },
+
+  async cancelUninstallWait(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('cancel_uninstall_wait');
+    }
+  },
+
+  async waitForUninstallCompletion(app: InstalledApp): Promise<UninstallResult> {
+    if (isTauriRuntime()) {
+      return invoke<UninstallResult>('wait_for_uninstall_completion', { app });
+    }
+    await delay(180);
+    return {
+      appId: app.id,
+      appName: app.name,
+      success: true,
+      exitCode: 0,
+      message: `Successfully uninstalled ${app.name}`,
+      stdout: '',
+      stderr: '',
+      dryRun: false,
+      waitStatus: 'verified',
+    };
+  },
+
+  async onUninstallProgress(
+    handler: (progress: UninstallProgressEvent) => void,
+  ): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<UninstallProgressEvent>('uninstall-progress', (event) => {
+        handler(event.payload);
+      });
+    }
+    return () => {};
   },
 
   async batchUninstall(
@@ -601,6 +638,7 @@ export const bridge = {
       stdout: '',
       stderr: '',
       dryRun: options.dryRun,
+      waitStatus: options.dryRun ? 'notApplicable' : 'verified',
     }));
     pushMockLog({
       action: 'batchUninstall',
@@ -841,8 +879,8 @@ export const bridge = {
     }
     await delay(100);
     return {
-      currentVersion: '0.4.4',
-      latestVersion: '0.4.4',
+      currentVersion: '0.4.5',
+      latestVersion: '0.4.5',
       hasUpdate: false,
       releaseNotes: '',
       releaseUrl: 'https://github.com/hankyleisplay/AetherUninstallTool/releases/latest',

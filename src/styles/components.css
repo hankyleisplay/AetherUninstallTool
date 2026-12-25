@@ -1013,6 +1013,38 @@
     block-size: 8px;
   }
 
+  .wait-status-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .wait-status-header > .spin {
+    flex-shrink: 0;
+    color: var(--accent);
+    animation: aether-spin 1s linear infinite;
+  }
+
+  .wait-status-detail {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .wait-hint {
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+
+  @keyframes aether-spin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
   /* Sub-tabs (Logs & Backups) */
   .tab-bar {
     display: inline-flex;
@@ -1688,7 +1720,8 @@
     .custom-progress-fill,
     .custom-progress-indeterminate,
     .advanced-chevron,
-    .advanced-panel {
+    .advanced-panel,
+    .wait-status-header > .spin {
       transition: none;
       animation: none;
     }

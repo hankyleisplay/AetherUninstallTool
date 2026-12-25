@@ -117,6 +117,38 @@ impl Default for UninstallOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum UninstallWaitStatus {
+    #[default]
+    Verified,
+    TimedOut,
+    CancelledByUser,
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UninstallStage {
+    Launching,
+    WaitingForProcess,
+    VerifyingRemoval,
+    Settling,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallProgressEvent {
+    pub app_id: String,
+    pub app_name: String,
+    pub stage: UninstallStage,
+    pub current_index: usize,
+    pub total_count: usize,
+    pub active_processes: usize,
+    pub elapsed_secs: u64,
+    pub timeout_secs: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UninstallResult {
@@ -128,6 +160,8 @@ pub struct UninstallResult {
     pub stdout: String,
     pub stderr: String,
     pub dry_run: bool,
+    #[serde(default)]
+    pub wait_status: UninstallWaitStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

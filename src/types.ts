@@ -79,6 +79,30 @@ export interface UninstallResult {
   stdout: string;
   stderr: string;
   dryRun: boolean;
+  waitStatus?: UninstallWaitStatus;
+}
+
+export type UninstallWaitStatus =
+  | 'verified'
+  | 'timedOut'
+  | 'cancelledByUser'
+  | 'notApplicable';
+
+export type UninstallStage =
+  | 'launching'
+  | 'waitingForProcess'
+  | 'verifyingRemoval'
+  | 'settling';
+
+export interface UninstallProgressEvent {
+  appId: string;
+  appName: string;
+  stage: UninstallStage;
+  currentIndex: number;
+  totalCount: number;
+  activeProcesses: number;
+  elapsedSecs: number;
+  timeoutSecs: number;
 }
 
 export interface BatchUninstallResult {

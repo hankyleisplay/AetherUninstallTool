@@ -1,19 +1,23 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::error::AppError;
 use crate::leftovers::{scan_directory_candidates, SearchRoot};
 use crate::models::{
     AppSource, FailedItemError, InstalledApp, LeftoverItem, LeftoverKind, RiskLevel,
-    UninstallOptions, UninstallResult,
+    UninstallOptions, UninstallResult, UninstallStage, UninstallWaitStatus,
 };
+use crate::process_wait::{wait_for_spawned_process, VerificationOutcome};
 use crate::safety::{compute_path_size, delete_path_safely};
-use crate::scanner::home_dir;
 use crate::scanner::parsers::{
     is_self_app, parse_desktop_entry, parse_dpkg_owner_batch, parse_dpkg_query_output,
     parse_flatpak_list_output, parse_snap_list_output, strip_desktop_exec_codes,
+};
+use crate::scanner::{
+    capture_pre_uninstall_snapshot, home_dir, is_app_removed, verify_uninstall_completion,
+    UninstallObserver,
 };
 
 fn command_exists(bin: &str) -> bool {
@@ -500,9 +504,57 @@ pub fn scan_app_leftovers(app: &InstalledApp) -> Result<Vec<LeftoverItem>, AppEr
     Ok(scan_directory_candidates(&roots, app, Some(&home)))
 }
 
+fn finalize_wait_verification(
+    app: &InstalledApp,
+    pre_snap: &crate::scanner::PreUninstallSnapshot,
+    observer: &mut UninstallObserver<'_>,
+    exit_code: Option<i32>,
+    success_message: String,
+    stdout: String,
+    stderr: String,
+) -> UninstallResult {
+    match verify_uninstall_completion(app, pre_snap, observer) {
+        VerificationOutcome::Verified => UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: true,
+            exit_code,
+            message: success_message,
+            stdout,
+            stderr,
+            dry_run: false,
+            wait_status: UninstallWaitStatus::Verified,
+        },
+        VerificationOutcome::TimedOut => UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: false,
+            exit_code,
+            message: "Uninstaller exited, but the app still appears installed after 60s"
+                .to_string(),
+            stdout,
+            stderr,
+            dry_run: false,
+            wait_status: UninstallWaitStatus::TimedOut,
+        },
+        VerificationOutcome::Cancelled => UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: false,
+            exit_code,
+            message: "Waiting cancelled by user; uninstaller continues in background".to_string(),
+            stdout,
+            stderr,
+            dry_run: false,
+            wait_status: UninstallWaitStatus::CancelledByUser,
+        },
+    }
+}
+
 pub fn uninstall_single_app(
     app: &InstalledApp,
     options: &UninstallOptions,
+    observer: &mut UninstallObserver<'_>,
 ) -> Result<UninstallResult, AppError> {
     if options.dry_run {
         return Ok(UninstallResult {
@@ -514,8 +566,12 @@ pub fn uninstall_single_app(
             stdout: String::new(),
             stderr: String::new(),
             dry_run: true,
+            wait_status: UninstallWaitStatus::NotApplicable,
         });
     }
+
+    let pre_snap = capture_pre_uninstall_snapshot(app);
+    (observer.on_progress)(UninstallStage::Launching, 0, 0, 0);
 
     let home = home_dir();
     match app.source {
@@ -532,7 +588,7 @@ pub fn uninstall_single_app(
                 cmd.arg("--delete-data");
             }
             cmd.arg(app_id);
-            run_command_result(app, cmd)
+            run_command_result(app, cmd, &pre_snap, observer)
         }
         AppSource::Snap => {
             let Some(snap_name) = app.bundle_or_package_id.as_deref() else {
@@ -544,7 +600,7 @@ pub fn uninstall_single_app(
                 cmd.arg("--purge");
             }
             cmd.arg(snap_name);
-            run_command_result(app, cmd)
+            run_command_result(app, cmd, &pre_snap, observer)
         }
         AppSource::DebPackage => {
             let Some(pkg) = app.bundle_or_package_id.as_deref() else {
@@ -557,23 +613,22 @@ pub fn uninstall_single_app(
             };
             let mut cmd = Command::new("pkexec");
             cmd.args(["apt-get", action, "-y", pkg]);
-            run_command_result(app, cmd)
+            run_command_result(app, cmd, &pre_snap, observer)
         }
         AppSource::AppImage => {
             let Some(loc) = app.install_location.as_deref() else {
                 return Err(AppError::InvalidInput("Missing AppImage path".to_string()));
             };
             delete_path_safely(Path::new(loc), options.prefer_trash, false, home.as_deref())?;
-            Ok(UninstallResult {
-                app_id: app.id.clone(),
-                app_name: app.name.clone(),
-                success: true,
-                exit_code: Some(0),
-                message: format!("Removed AppImage: {loc}"),
-                stdout: String::new(),
-                stderr: String::new(),
-                dry_run: false,
-            })
+            Ok(finalize_wait_verification(
+                app,
+                &pre_snap,
+                observer,
+                Some(0),
+                format!("Removed AppImage: {loc}"),
+                String::new(),
+                String::new(),
+            ))
         }
         AppSource::DesktopEntry => {
             if let Some(desktop) = app.desktop_file.as_deref() {
@@ -583,16 +638,15 @@ pub fn uninstall_single_app(
                     false,
                     home.as_deref(),
                 )?;
-                return Ok(UninstallResult {
-                    app_id: app.id.clone(),
-                    app_name: app.name.clone(),
-                    success: true,
-                    exit_code: Some(0),
-                    message: format!("Removed desktop entry: {desktop}"),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    dry_run: false,
-                });
+                return Ok(finalize_wait_verification(
+                    app,
+                    &pre_snap,
+                    observer,
+                    Some(0),
+                    format!("Removed desktop entry: {desktop}"),
+                    String::new(),
+                    String::new(),
+                ));
             }
             Err(AppError::CommandFailed(
                 "No uninstall command available for this desktop entry".to_string(),
@@ -605,26 +659,54 @@ pub fn uninstall_single_app(
     }
 }
 
-fn run_command_result(app: &InstalledApp, mut cmd: Command) -> Result<UninstallResult, AppError> {
-    let output = cmd.output()?;
-    let success = output.status.success();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+fn run_command_result(
+    app: &InstalledApp,
+    mut cmd: Command,
+    pre_snap: &crate::scanner::PreUninstallSnapshot,
+    observer: &mut UninstallObserver<'_>,
+) -> Result<UninstallResult, AppError> {
+    let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let wait_res = wait_for_spawned_process(child, observer.cancel, false, |active, elapsed| {
+        (observer.on_progress)(UninstallStage::WaitingForProcess, active, elapsed, 0);
+    });
+    if wait_res.cancelled {
+        return Ok(UninstallResult {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            success: false,
+            exit_code: None,
+            message: "Waiting cancelled by user; uninstaller continues in background".to_string(),
+            stdout: String::new(),
+            stderr: String::new(),
+            dry_run: false,
+            wait_status: UninstallWaitStatus::CancelledByUser,
+        });
+    }
+    if wait_res.exit_code == Some(0) || is_app_removed(app, pre_snap) {
+        return Ok(finalize_wait_verification(
+            app,
+            pre_snap,
+            observer,
+            wait_res.exit_code,
+            format!("Successfully uninstalled {}", app.name),
+            wait_res.stdout,
+            wait_res.stderr,
+        ));
+    }
     Ok(UninstallResult {
         app_id: app.id.clone(),
         app_name: app.name.clone(),
-        success,
-        exit_code: output.status.code(),
-        message: if success {
-            format!("Successfully uninstalled {}", app.name)
-        } else if !stderr.is_empty() {
-            stderr.clone()
+        success: false,
+        exit_code: wait_res.exit_code,
+        message: if !wait_res.stderr.is_empty() {
+            wait_res.stderr.clone()
         } else {
-            format!("Uninstaller exited with status {:?}", output.status.code())
+            format!("Uninstaller exited with status {:?}", wait_res.exit_code)
         },
-        stdout,
-        stderr,
+        stdout: wait_res.stdout,
+        stderr: wait_res.stderr,
         dry_run: false,
+        wait_status: UninstallWaitStatus::NotApplicable,
     })
 }
 
